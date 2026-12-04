@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -25,12 +26,48 @@ inline void check_cuda_runtime(const cudaError_t error, const char* expression) 
 #endif
 
 class Device {
-    cudaDeviceProp prop{};
-    int64_t clock_rate = 0;
-    bool initialized = false;
+public:
+    // Optional-field mirror of the hardware properties exposed by Device.
+    // Unset fields inherit from the base Device in `with(...)`.
+    struct Properties {
+        std::optional<int> arch_major;
+        std::optional<int> arch_minor;
+        std::optional<int> num_sms;
+        std::optional<int> num_l2_cache_bytes;
+        std::optional<int> num_smem_bytes;
+        std::optional<int64_t> clock_rate;  // Exact Hz
+    };
+
+private:
+    mutable cudaDeviceProp prop{};
+    mutable int64_t clock_rate = 0;
+    mutable bool initialized = false;
 
 public:
-    const cudaDeviceProp& get_prop() {
+    [[nodiscard]] Device with(const Properties& overrides) const {
+        DJ_HOST_ASSERT(not overrides.arch_major or *overrides.arch_major > 0, "invalid arch_major in Device::Properties");
+        DJ_HOST_ASSERT(not overrides.arch_minor or (*overrides.arch_minor >= 0 and *overrides.arch_minor < 10),
+                       "invalid arch_minor in Device::Properties");
+        DJ_HOST_ASSERT(not overrides.num_sms or *overrides.num_sms > 0, "invalid num_sms in Device::Properties");
+        DJ_HOST_ASSERT(not overrides.num_l2_cache_bytes or *overrides.num_l2_cache_bytes >= 0,
+                       "invalid num_l2_cache_bytes in Device::Properties");
+        DJ_HOST_ASSERT(not overrides.num_smem_bytes or *overrides.num_smem_bytes >= 0,
+                       "invalid num_smem_bytes in Device::Properties");
+        DJ_HOST_ASSERT(not overrides.clock_rate or *overrides.clock_rate > 0, "invalid clock_rate in Device::Properties");
+
+        Device copy;
+        copy.prop = get_prop();
+        copy.clock_rate = overrides.clock_rate ? *overrides.clock_rate : get_clock_rate();
+        copy.initialized = true;
+        if (overrides.arch_major) copy.prop.major = *overrides.arch_major;
+        if (overrides.arch_minor) copy.prop.minor = *overrides.arch_minor;
+        if (overrides.num_sms) copy.prop.multiProcessorCount = *overrides.num_sms;
+        if (overrides.num_l2_cache_bytes) copy.prop.l2CacheSize = *overrides.num_l2_cache_bytes;
+        if (overrides.num_smem_bytes) copy.prop.sharedMemPerBlockOptin = static_cast<size_t>(*overrides.num_smem_bytes);
+        return copy;
+    }
+
+    const cudaDeviceProp& get_prop() const {
         if (not initialized) {
             // `cudaFree(nullptr)` is to ensure the current CUDA context exists before later driver API calls
             int device_index = 0;
@@ -42,13 +79,13 @@ public:
         return prop;
     }
 
-    int get_num_sms() { return get_prop().multiProcessorCount; }
+    int get_num_sms() const { return get_prop().multiProcessorCount; }
 
-    int get_num_l2_cache_bytes() { return get_prop().l2CacheSize; }
+    int get_num_l2_cache_bytes() const { return get_prop().l2CacheSize; }
 
-    int get_num_smem_bytes() { return static_cast<int>(get_prop().sharedMemPerBlockOptin); }
+    int get_num_smem_bytes() const { return static_cast<int>(get_prop().sharedMemPerBlockOptin); }
 
-    int64_t get_clock_rate() {
+    int64_t get_clock_rate() const {
         if (clock_rate == 0) {
             int device_index = 0;
             int rate = 0;
@@ -59,13 +96,13 @@ public:
         return clock_rate;
     }
 
-    int get_arch_major() { return get_prop().major; }
+    int get_arch_major() const { return get_prop().major; }
 
-    int get_arch_minor() { return get_prop().minor; }
+    int get_arch_minor() const { return get_prop().minor; }
 
-    std::pair<int, int> get_arch_pair() { return {get_arch_major(), get_arch_minor()}; }
+    std::pair<int, int> get_arch_pair() const { return {get_arch_major(), get_arch_minor()}; }
 
-    std::string get_arch(const bool use_arch_family = true, const bool number_only = false) {
+    std::string get_arch(const bool use_arch_family = true, const bool number_only = false) const {
         const auto [major, minor] = get_arch_pair();
         const auto arch = std::to_string(major * 10 + minor);
 

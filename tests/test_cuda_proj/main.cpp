@@ -3321,6 +3321,155 @@ void test_kernel_count(Runtime& runtime) {
         "expected exactly one kernel");
 }
 
+void test_cuda_variants(Runtime& base_runtime, const fs::path& include_dir, const fs::path& cache_root) {
+    using Device = deep_jit::cuda::Device;
+
+    const auto variant_cache = cache_root / "cuda_variants";
+    set_env("VARIANTS_JIT_CACHE_DIR", variant_cache.string());
+    const auto variant_runtime_ptr = make_runtime_with_prefix("VARIANTS", include_dir);
+    auto& runtime = *variant_runtime_ptr;
+
+    // Device::Properties + with() override semantics (compare sm_90 and sm_100;
+    // keep non-arch properties identical to sm_90, and test arch_minor -> 0 override)
+    const Device sm90 = base_runtime.device.with({
+        .arch_major = 9,
+        .arch_minor = 0,
+        .num_sms = 132,
+        .clock_rate = 1980'000'000,
+    });
+    const Device sm90_alt = sm90.with({
+        .num_sms = 114,
+        .clock_rate = 1755'000'000,
+    });
+    const Device sm100 = sm90.with({.arch_major = 10, .arch_minor = 0});
+    const Device sm86 = sm90.with({.arch_major = 8, .arch_minor = 6});
+    const Device sm80 = sm86.with({.arch_minor = 0});
+
+    DJ_HOST_ASSERT(sm86.get_arch() == "86" and sm80.get_arch() == "80");
+    DJ_HOST_ASSERT(sm90.get_arch() == "90a" and sm90.get_arch(false) == "90a");
+    DJ_HOST_ASSERT(sm100.get_arch() == "100f" and sm100.get_arch(false) == "100a");
+    DJ_HOST_ASSERT(sm90.get_num_sms() == 132 and sm90_alt.get_num_sms() == 114);
+    DJ_HOST_ASSERT(sm100.get_num_sms() == sm90.get_num_sms() and sm100.get_clock_rate() == sm90.get_clock_rate());
+    DJ_HOST_ASSERT(sm90.get_num_smem_bytes() == runtime.device.get_num_smem_bytes());
+
+    // CompilerInfo hash ignores host build-timestamp line ("Built on ...")
+    const deep_jit::CUDA::CompilerInfo host_a_info {
+        "/usr/local/cuda/bin/nvcc",
+        "nvcc: NVIDIA (R) Cuda compiler driver\nBuilt on Mon_Jan_01_00:00:01_PST_2025\n"
+        "Cuda compilation tools, release 12.9, V12.9.0\nBuild cuda_12.9.r12.9/compiler.0_0\n",
+    };
+    const deep_jit::CUDA::CompilerInfo host_b_info {
+        "/usr/local/cuda/bin/nvcc",
+        "nvcc: NVIDIA (R) Cuda compiler driver\nBuilt on Mon_Jan_01_00:05:00_PST_2025\n"
+        "Cuda compilation tools, release 12.9, V12.9.0\nBuild cuda_12.9.r12.9/compiler.0_0\n",
+    };
+    DJ_HOST_ASSERT(host_a_info.get_hash() == host_b_info.get_hash(),
+                   "same CUDA release across hosts must produce identical compiler hash");
+
+    // Same-major variants derived from runtime.device + one cross-major variant (which must be filtered out)
+    const Device cur_a = runtime.device.with({.num_sms = 132, .clock_rate = 1980'000'000});
+    const Device cur_b = runtime.device.with({.num_sms = 114, .clock_rate = 1755'000'000});
+    const Device cross_major = (runtime.device.get_arch_major() == 9) ? sm100 : sm90;
+
+    // Default (JIT_COMPILE_VARIANTS=1): compiles matching-major variants and skips cross-major variants
+    runtime.register_variants({cur_a, cur_b, cross_major});
+
+    // 1. Existing compile(name, string) compiles current arch and skips cross-major variant
+    const auto static_src = get_template_source(71);
+    const auto static_kernel = runtime.compile("variant_static", static_src);
+    DJ_HOST_ASSERT(launch_value(runtime, static_kernel, 1) == 72);
+    {
+        auto cross_opts = runtime.default_compiler_options;
+        cross_opts.arch = cross_major.get_arch();
+        const auto cross_artifact = variant_cache / "cache" / ("variant_static." + runtime.cache_key(static_src, cross_opts));
+        DJ_HOST_ASSERT(not fs::exists(cross_artifact),
+                       "cross-major variant unexpectedly compiled: {}", cross_artifact.string());
+    }
+
+    // 2. Device-parameterized compile(name, source_fn) compiles all same-major SM combinations & launches current device
+    int sm_source_calls = 0;
+    const auto sm_source_fn = [&sm_source_calls](const Device& d) {
+        ++sm_source_calls;
+        return get_template_source(d.get_num_sms());
+    };
+    const auto sm_kernel = runtime.compile("variant_sm", sm_source_fn);
+    DJ_HOST_ASSERT(sm_source_calls == 3, "cold compile should evaluate current device + 2 same-major variants, got {}", sm_source_calls);
+    DJ_HOST_ASSERT(launch_value(runtime, sm_kernel, 1) == runtime.device.get_num_sms() + 1);
+    for (const auto& v: {cur_a, cur_b}) {
+        auto opts = runtime.default_compiler_options;
+        opts.arch = v.get_arch();
+        const auto artifact = variant_cache / "cache" / ("variant_sm." + runtime.cache_key(get_template_source(v.get_num_sms()), opts));
+        DJ_HOST_ASSERT(fs::exists(artifact / ".committed"), "missing SM variant cubin: {}", artifact.string());
+    }
+
+    // mem_cache hit: evaluates source_fn only once (for current device)
+    sm_source_calls = 0;
+    DJ_HOST_ASSERT(runtime.compile("variant_sm", sm_source_fn) == sm_kernel);
+    DJ_HOST_ASSERT(sm_source_calls == 1, "mem_cache hit must evaluate source_fn only once, got {}", sm_source_calls);
+
+    // disk_cache hit on a fresh Runtime (empty mem_cache): evaluates source_fn only once and skips sidecar expansion
+    {
+        const auto warm_runtime = make_runtime_with_prefix("VARIANTS", include_dir);
+        const int uncached_sms = (warm_runtime->device.get_num_sms() == 98) ? 96 : 98;
+        const Device uncached_c = warm_runtime->device.with({.num_sms = uncached_sms, .clock_rate = 1600'000'000});
+        warm_runtime->register_variants({cur_a, cur_b, uncached_c});
+        sm_source_calls = 0;
+        const auto warm_kernel = warm_runtime->compile("variant_sm", sm_source_fn);
+        DJ_HOST_ASSERT(sm_source_calls == 1, "disk_cache hit must evaluate source_fn only once, got {}", sm_source_calls);
+        DJ_HOST_ASSERT(launch_value(*warm_runtime, warm_kernel, 1) == warm_runtime->device.get_num_sms() + 1);
+        const auto uncached_artifact = variant_cache / "cache" /
+            ("variant_sm." + warm_runtime->cache_key(get_template_source(uncached_sms), warm_runtime->default_compiler_options));
+        DJ_HOST_ASSERT(not fs::exists(uncached_artifact),
+                       "disk_cache hit unexpectedly triggered sidecar compilation: {}", uncached_artifact.string());
+    }
+
+    // 3. Multi-arch within the same major (sm_80 + sm_86) + concrete arch + clock rate + empty-string skip
+    {
+        const auto sm8_runtime = make_runtime_with_prefix("VARIANTS", include_dir);
+        sm8_runtime->device = sm80;
+        sm8_runtime->default_compiler_options.arch = sm80.get_arch();
+        const Device sm86_high = sm86.with({.num_sms = 132, .clock_rate = 1800'000'000});
+        const Device sm86_low = sm86.with({.num_sms = 84, .clock_rate = 1500'000'000});
+        sm8_runtime->register_variants({sm80, sm86_high, sm86_low, sm90});
+        sm8_runtime->compile_without_load("variant_multi_arch", [](const Device& d) -> std::string {
+            if (d.get_num_sms() < 100)
+                return "";
+            return get_template_source(static_cast<int>(d.get_clock_rate() / 1'000'000));
+        }, {.arch = sm8_runtime->device.get_arch(false)});
+
+        for (const auto& v: {sm80, sm86_high}) {
+            auto opts = sm8_runtime->default_compiler_options;
+            opts.arch = v.get_arch(false);
+            const auto src = get_template_source(static_cast<int>(v.get_clock_rate() / 1'000'000));
+            const auto artifact = variant_cache / "cache" / ("variant_multi_arch." + sm8_runtime->cache_key(src, opts));
+            DJ_HOST_ASSERT(fs::exists(artifact / ".committed"), "missing same-major multi-arch cubin: {}", artifact.string());
+        }
+    }
+
+    // Clear variants to restore single-device mode
+    runtime.register_variants({});
+
+    // Disabled (VARIANTS_JIT_COMPILE_VARIANTS=0): registered variants are ignored and only current device compiles
+    set_env("VARIANTS_JIT_COMPILE_VARIANTS", "0");
+    const auto disabled_runtime = make_runtime_with_prefix("VARIANTS", include_dir);
+    unset_env("VARIANTS_JIT_COMPILE_VARIANTS");
+    const int alt_sms = (disabled_runtime->device.get_num_sms() == 132) ? 114 : 132;
+    const Device disabled_alt = disabled_runtime->device.with({.num_sms = alt_sms});
+    disabled_runtime->register_variants({disabled_alt});
+    const auto off_kernel = disabled_runtime->compile("variant_disabled", [](const Device& d) {
+        return get_template_source(d.get_num_sms());
+    });
+    DJ_HOST_ASSERT(launch_value(*disabled_runtime, off_kernel, 1) == disabled_runtime->device.get_num_sms() + 1);
+    {
+        const auto alt_src = get_template_source(alt_sms);
+        const auto other_artifact = variant_cache / "cache" / ("variant_disabled." + disabled_runtime->cache_key(alt_src, disabled_runtime->default_compiler_options));
+        DJ_HOST_ASSERT(not fs::exists(other_artifact),
+                       "variant sidecar unexpectedly compiled when JIT_COMPILE_VARIANTS=0");
+    }
+    check_tmp_is_empty(variant_cache);
+    unset_env("VARIANTS_JIT_CACHE_DIR");
+}
+
 void run_tests(pybind11::module_ module) {
     const auto cache_root_env = std::getenv("DEEP_JIT_CUDA_TEST_CACHE_ROOT");
     DJ_HOST_ASSERT(cache_root_env != nullptr, "DEEP_JIT_CUDA_TEST_CACHE_ROOT must be set");
@@ -3384,6 +3533,7 @@ void run_tests(pybind11::module_ module) {
     run_test("backend output validation", [&] { test_backend_output_validation(*runtime, cache_root); });
     run_test("dump artifacts and launch overhead", [&] { test_dump_and_launch_overhead(*runtime); });
     run_test("dump options on cache hit", [&] { test_dump_options_on_cache_hit(cache_root); });
+    run_test("CUDA device variants", [&] { test_cuda_variants(*runtime, include_dir, cache_root); });
     check_tmp_is_empty(cache_root);
 
     std::puts("All DeepJIT tests passed");

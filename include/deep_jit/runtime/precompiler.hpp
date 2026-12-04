@@ -109,6 +109,10 @@ public:
         std::_Exit(EXIT_FAILURE);
     }
 
+    [[nodiscard]] bool is_submitted(const std::string& key) const {
+        return submitted.contains(key);
+    }
+
     template <typename F>
     void enqueue(const std::string& key, F&& function) {
         if (stopping)
