@@ -1,14 +1,16 @@
 #pragma once
 
+#include <algorithm>
 #include <concepts>
 #include <filesystem>
 #include <future>
+#include <iterator>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -29,30 +31,48 @@ namespace deep_jit {
 namespace detail {
 
 template <typename Backend>
-concept HasDeviceVariants = requires(const typename Backend::Device& dev) {
-    typename Backend::Device::Properties;
+concept SupportsVariants = requires(const typename Backend::Device& dev,
+                                    const typename Backend::CompilerOptions& opts) {
     { dev.get_arch_major() } -> std::same_as<int>;
+    { Backend::resolve_variant_options(opts, opts, dev, dev) } -> std::same_as<typename Backend::CompilerOptions>;
 };
+
+template <typename Prop, typename Device>
+concept DevicePropertyFor = std::equality_comparable<Prop> and requires(const Device& dev) {
+    { Prop::from(dev) } -> std::same_as<Prop>;
+};
+
+// Matches callables whose parameters are all `DevicePropertyFor<..., Device>`
+// (including 0-parameter callables), exposing `Tuple` and `project(dev)` for deduplication.
+template <typename T, typename Device>
+struct ProjectedCall : std::false_type {};
+
+template <typename Device, bool NoExcept, typename R, typename... Props>
+    requires (std::convertible_to<R, std::string> and (DevicePropertyFor<std::remove_cvref_t<Props>, Device> and ...))
+struct ProjectedCall<R (*)(Props...) noexcept(NoExcept), Device> : std::true_type {
+    using Tuple = std::tuple<std::remove_cvref_t<Props>...>;
+    [[nodiscard]] static Tuple project([[maybe_unused]] const Device& dev) {
+        return {std::remove_cvref_t<Props>::from(dev)...};
+    }
+};
+
+template <typename Device, bool NoExcept, typename C, typename R, typename... Props>
+struct ProjectedCall<R (C::*)(Props...) const noexcept(NoExcept), Device> : ProjectedCall<R (*)(Props...) noexcept(NoExcept), Device> {};
+
+template <typename Device, bool NoExcept, typename C, typename R, typename... Props>
+struct ProjectedCall<R (C::*)(Props...) noexcept(NoExcept), Device> : ProjectedCall<R (*)(Props...) noexcept(NoExcept), Device> {};
+
+template <typename Fn, typename Device>
+    requires requires { &std::decay_t<Fn>::operator(); }
+struct ProjectedCall<Fn, Device> : ProjectedCall<decltype(&std::decay_t<Fn>::operator()), Device> {};
 
 template <typename SourceFn, typename Backend>
-concept VariantSourceFn = HasDeviceVariants<Backend> and
-                          not std::convertible_to<SourceFn, std::string> and
-                          requires(SourceFn& fn, const typename Backend::Device& dev) {
-                              { fn(dev) } -> std::convertible_to<std::string>;
-                          };
+concept VariantSourceFn =
+    SupportsVariants<Backend> and
+    not std::convertible_to<SourceFn, std::string> and
+    ProjectedCall<SourceFn, typename Backend::Device>::value;
 
-template <typename Backend>
-struct VariantTraits {
-    struct Empty {};
-    using Device = Empty;
-    using Storage = Empty;
-};
-
-template <HasDeviceVariants Backend>
-struct VariantTraits<Backend> {
-    using Device = typename Backend::Device;
-    using Storage = std::vector<Device>;
-};
+struct NoopOnMiss {};
 
 }  // namespace detail
 
@@ -100,60 +120,28 @@ public:
         }
     }
 
-    // Register target devices for sidecar multi-variant compilation.
-    // Passing an empty list clears registered variants and restores single-device compilation.
-    void register_variants(std::vector<typename detail::VariantTraits<Backend>::Device> variants)
-        requires detail::HasDeviceVariants<Backend> {
-        const std::lock_guard lock(variants_mutex);
-        registered_variants = std::move(variants);
+    void register_variants(std::vector<Device> target_variants) requires detail::SupportsVariants<Backend> {
+        variants = std::move(target_variants);
     }
 
     std::shared_ptr<Kernel> compile(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
-        const auto options = default_compiler_options.override_with(override_options);
-        const auto key = cache_key(source, options);
-        if (precompiler) {
-            enqueue_precompile(
-                name, [&](const Device&) -> const std::string& { return source; }, source, key, options, override_options);
-            return nullptr;
-        }
-        return mem_cache.get_or_create(key, [&] {
-            return compile_primary_and_sidecars<true>(
-                name, [&](const Device&) -> const std::string& { return source; }, source, key, options, override_options);
-        });
+        return compile_entry<true>(name, [&]() -> const std::string& { return source; }, override_options);
     }
 
     template <typename SourceFn>
         requires detail::VariantSourceFn<SourceFn, Backend>
     std::shared_ptr<Kernel> compile(const std::string& name, SourceFn&& source_fn, const CompilerOptions& override_options = {}) {
-        const std::string source = source_fn(device);
-        if (precompiler) {
-            const auto options = default_compiler_options.override_with(override_options);
-            const std::string key = source.empty() ? std::string{} : cache_key(source, options);
-            enqueue_precompile(name, source_fn, source, key, options, override_options);
-            return nullptr;
-        }
-        DJ_HOST_ASSERT(not source.empty(), "source generator returned empty source for current device");
-        const auto options = default_compiler_options.override_with(override_options);
-        const auto key = cache_key(source, options);
-        return mem_cache.get_or_create(key, [&] {
-            return compile_primary_and_sidecars<true>(name, source_fn, source, key, options, override_options);
-        });
+        return compile_entry<true>(name, source_fn, override_options);
     }
 
     std::filesystem::path compile_without_load(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
-        const auto options = default_compiler_options.override_with(override_options);
-        const auto key = cache_key(source, options);
-        return compile_primary_and_sidecars<false>(
-            name, [&](const Device&) -> const std::string& { return source; }, source, key, options, override_options);
+        return compile_entry<false>(name, [&]() -> const std::string& { return source; }, override_options);
     }
 
     template <typename SourceFn>
         requires detail::VariantSourceFn<SourceFn, Backend>
     std::filesystem::path compile_without_load(const std::string& name, SourceFn&& source_fn, const CompilerOptions& override_options = {}) {
-        const std::string source = source_fn(device);
-        const auto options = default_compiler_options.override_with(override_options);
-        const std::string key = source.empty() ? std::string{} : cache_key(source, options);
-        return compile_primary_and_sidecars<false>(name, source_fn, source, key, options, override_options);
+        return compile_entry<false>(name, source_fn, override_options);
     }
 
     std::filesystem::path compile(const std::string& name, const std::string& source,
@@ -170,216 +158,218 @@ public:
     }
 
     std::string cache_key(const std::string& source, const CompilerOptions& options) {
-        auto hash = hash_base;
-        options.update_hash(hash);
-        return hash.update(options.get_post_hook_hash(config))
-                   .update(parser.parse_into_hash(source))
-                   .get_hex_digest();
+        return options_hash(options).update(parser.parse_into_hash(source)).get_hex_digest();
     }
 
 private:
-    std::unique_ptr<Precompiler> precompiler;
-    bool compile_variants_enabled = true;
-    mutable std::mutex variants_mutex;
-    [[no_unique_address]] typename detail::VariantTraits<Backend>::Storage registered_variants{};
-
     struct VariantTarget {
         std::string source;
         std::string key;
         CompilerOptions options;
     };
 
-    [[nodiscard]] std::vector<Device> snapshot_variants() const requires detail::HasDeviceVariants<Backend> {
-        const std::lock_guard lock(variants_mutex);
-        return registered_variants;
+    std::unique_ptr<Precompiler> precompiler;
+    bool compile_variants_enabled = true;
+    std::vector<Device> variants;
+    std::optional<std::pair<CompilerOptions, hash::FNV1a>> cached_default_options_hash;
+
+    [[nodiscard]] hash::FNV1a options_hash(const CompilerOptions& options) const {
+        auto hash = hash_base;
+        options.update_hash(hash);
+        hash.update(options.get_post_hook_hash(config));
+        return hash;
+    }
+
+    [[nodiscard]] hash::FNV1a default_options_hash() {
+        if (not cached_default_options_hash or cached_default_options_hash->first != default_compiler_options)
+            cached_default_options_hash.emplace(default_compiler_options, options_hash(default_compiler_options));
+        return cached_default_options_hash->second;
     }
 
     template <typename SourceFn>
-    std::vector<VariantTarget> collect_sidecar_targets(SourceFn&& source_fn,
-                                                       const CompilerOptions& override_options,
-                                                       const std::vector<Device>& variants,
-                                                       const std::string& primary_key)
-        requires detail::HasDeviceVariants<Backend> {
+    std::vector<VariantTarget> collect_sidecar_targets(SourceFn& source_fn,
+                                                       const std::string& cur_source,
+                                                       const std::string& cur_source_hash,
+                                                       const std::string& primary_key,
+                                                       const CompilerOptions& override_options)
+        requires detail::SupportsVariants<Backend> {
+        using Call = detail::ProjectedCall<SourceFn, Device>;
+        struct Cached {
+            typename Call::Tuple props;
+            std::string source;
+            std::string hash;
+        };
+        std::vector<Cached> proj_cache = {{Call::project(device), cur_source, cur_source_hash}};
         std::vector<VariantTarget> targets;
         std::unordered_set<std::string> seen;
         if (not primary_key.empty())
             seen.insert(primary_key);
+
         for (const auto& variant: variants) {
             if (variant.get_arch_major() != device.get_arch_major())
                 continue;
-            std::string src = source_fn(variant);
-            if (src.empty())
+            const auto props = Call::project(variant);
+            auto it = std::ranges::find_if(proj_cache, [&](const auto& e) { return e.props == props; });
+            if (it == proj_cache.end()) {
+                std::string src = std::apply(source_fn, props);
+                std::string hash = src.empty() ? std::string{} : parser.parse_into_hash(src);
+                proj_cache.push_back({props, std::move(src), std::move(hash)});
+                it = std::prev(proj_cache.end());
+            }
+            if (it->source.empty())
                 continue;
             auto opts = Backend::resolve_variant_options(default_compiler_options, override_options, device, variant);
-            auto key = cache_key(src, opts);
+            auto key = options_hash(opts).update(it->hash).get_hex_digest();
             if (seen.insert(key).second)
-                targets.push_back({std::move(src), std::move(key), std::move(opts)});
+                targets.push_back({it->source, std::move(key), std::move(opts)});
         }
         return targets;
     }
 
-    template <typename SourceFn>
-    void enqueue_precompile(const std::string& name,
-                            SourceFn&& source_fn,
-                            const std::string& cur_source,
-                            const std::string& cur_key,
-                            const CompilerOptions& cur_options,
-                            const CompilerOptions& override_options) {
-        if (not cur_source.empty()) {
-            const auto primary_dedup = name + "." + cur_key;
-            if (precompiler->is_submitted(primary_dedup))
-                return;
-            precompiler->enqueue(primary_dedup, [this, name, cur_source, cur_key, cur_options] {
-                compile_impl<false>(name, cur_source, cur_key, cur_options);
-            });
+    template <bool load, typename SourceFn>
+    auto compile_entry(const std::string& name, SourceFn&& source_fn, const CompilerOptions& override_options) {
+        using Call = detail::ProjectedCall<SourceFn, Device>;
+        const auto cur_props = Call::project(device);
+        decltype(auto) source = std::apply(source_fn, cur_props);
+        if constexpr (load) {
+            if (not precompiler)
+                DJ_HOST_ASSERT(not source.empty(), "source generator returned empty source for current device");
         }
-        if constexpr (detail::HasDeviceVariants<Backend>) {
-            if (compile_variants_enabled) {
-                if (const auto variants = snapshot_variants(); not variants.empty()) {
-                    for (auto& t: collect_sidecar_targets(source_fn, override_options, variants, cur_key)) {
-                        const auto dedup_key = name + "." + t.key;
-                        precompiler->enqueue(dedup_key, [this, name, t = std::move(t)] {
-                            compile_impl<false>(name, t.source, t.key, t.options);
-                        });
-                    }
-                }
+
+        std::optional<CompilerOptions> overridden;
+        if (override_options != CompilerOptions{})
+            overridden.emplace(default_compiler_options.override_with(override_options));
+        const auto& options = overridden ? *overridden : default_compiler_options;
+
+        std::string source_hash, key;
+        if (not source.empty()) {
+            source_hash = parser.parse_into_hash(source);
+            auto hash = overridden ? options_hash(options) : default_options_hash();
+            key = hash.update(source_hash).get_hex_digest();
+        }
+
+        if constexpr (load) {
+            if (precompiler) {
+                enqueue_precompile(name, source_fn, source, source_hash, key, options, override_options);
+                return std::shared_ptr<Kernel>{};
             }
+            return mem_cache.get_or_create(key, [&] {
+                return compile_with_sidecars<true>(name, source_fn, source, source_hash, key, options, override_options);
+            });
+        } else {
+            return compile_with_sidecars<false>(name, source_fn, source, source_hash, key, options, override_options);
         }
     }
 
-    std::filesystem::path compile_sidecars_only(const std::string& name,
-                                                const std::vector<VariantTarget>& sidecars) const
-        requires detail::HasDeviceVariants<Backend> {
-        [[maybe_unused]] GilScopedRelease gil_release;
-        std::vector<std::future<std::filesystem::path>> futures;
-        futures.reserve(sidecars.size());
-        for (const auto& t: sidecars) {
-            futures.push_back(std::async(std::launch::async, [this, &name, &t] {
-                return compile_impl<false>(name, t.source, t.key, t.options);
-            }));
+    template <typename SourceFn>
+    void enqueue_precompile(const std::string& name,
+                            [[maybe_unused]] SourceFn& source_fn,
+                            const std::string& cur_source,
+                            [[maybe_unused]] const std::string& cur_source_hash,
+                            const std::string& cur_key,
+                            const CompilerOptions& cur_options,
+                            [[maybe_unused]] const CompilerOptions& override_options) {
+        if (not cur_source.empty()) {
+            precompiler->enqueue(name + "." + cur_key, [this, name, cur_source, cur_key, cur_options] {
+                compile_impl<false>(name, cur_source, cur_key, cur_options);
+            });
         }
-        std::filesystem::path result;
-        std::exception_ptr first_error;
-        for (auto& fut: futures) {
-            try {
-                const auto path = fut.get();
-                if (result.empty())
-                    result = path;
-            } catch (...) {
-                if (not first_error)
-                    first_error = std::current_exception();
+        if constexpr (detail::SupportsVariants<Backend>) {
+            if (compile_variants_enabled and not variants.empty()) {
+                for (auto& t: collect_sidecar_targets(source_fn, cur_source, cur_source_hash, cur_key, override_options)) {
+                    precompiler->enqueue(name + "." + t.key, [this, name, t = std::move(t)] {
+                        compile_impl<false>(name, t.source, t.key, t.options);
+                    });
+                }
             }
         }
-        if (first_error)
-            std::rethrow_exception(first_error);
-        return result;
     }
 
     // Check primary disk cache first; only evaluate and compile sidecar variants when
     // the primary entry misses disk cache and actually requires compilation.
     template <bool load, typename SourceFn>
-    auto compile_primary_and_sidecars(const std::string& name,
-                                      SourceFn&& source_fn,
-                                      const std::string& cur_source,
-                                      const std::string& cur_key,
-                                      const CompilerOptions& cur_options,
-                                      const CompilerOptions& override_options) {
-        if constexpr (not detail::HasDeviceVariants<Backend>) {
+    auto compile_with_sidecars(const std::string& name,
+                               [[maybe_unused]] SourceFn& source_fn,
+                               const std::string& cur_source,
+                               [[maybe_unused]] const std::string& cur_source_hash,
+                               const std::string& cur_key,
+                               const CompilerOptions& cur_options,
+                               [[maybe_unused]] const CompilerOptions& override_options) {
+        if constexpr (not detail::SupportsVariants<Backend>) {
             return compile_impl<load>(name, cur_source, cur_key, cur_options);
         } else {
-            if (not compile_variants_enabled)
+            if (not compile_variants_enabled or variants.empty())
                 return compile_impl<load>(name, cur_source, cur_key, cur_options);
 
-            if constexpr (not load) {
-                if (cur_source.empty()) {
-                    const auto variants = snapshot_variants();
-                    if (variants.empty())
-                        return std::filesystem::path{};
-                    const auto sidecars = collect_sidecar_targets(source_fn, override_options, variants, cur_key);
-                    return compile_sidecars_only(name, sidecars);
-                }
-            }
-
-            std::optional<GilScopedRelease> gil_release(std::in_place);
             std::vector<VariantTarget> sidecars;
             std::vector<std::future<std::filesystem::path>> futures;
             bool sidecars_started = false;
-            std::exception_ptr first_error;
-            using Result = std::conditional_t<load, std::shared_ptr<Kernel>, std::filesystem::path>;
-            Result result{};
+            auto start_sidecars = [&] {
+                if (sidecars_started)
+                    return;
+                sidecars_started = true;
+                sidecars = collect_sidecar_targets(source_fn, cur_source, cur_source_hash, cur_key, override_options);
+                futures.reserve(sidecars.size());
+                for (const auto& t: sidecars) {
+                    futures.push_back(std::async(std::launch::async, [this, &name, &t] {
+                        return compile_impl<false>(name, t.source, t.key, t.options);
+                    }));
+                }
+            };
+            auto join_sidecars = [&](const bool rethrow) {
+                if (futures.empty())
+                    return std::filesystem::path{};
+                [[maybe_unused]] GilScopedRelease gil_release;
+                std::filesystem::path first_path;
+                std::exception_ptr sidecar_error;
+                for (auto& fut: futures) {
+                    try {
+                        auto path = fut.get();
+                        if (first_path.empty())
+                            first_path = std::move(path);
+                    } catch (...) {
+                        if (not sidecar_error)
+                            sidecar_error = std::current_exception();
+                    }
+                }
+                if (rethrow and sidecar_error)
+                    std::rethrow_exception(sidecar_error);
+                return first_path;
+            };
 
-            size_t first_root = 0;
-            for (;;) {
-                auto entry = disk_cache.entry(name, cur_key, first_root);
-                try {
-                    if (not entry.hit) {
-                        if (not sidecars_started) {
-                            sidecars_started = true;
-                            if (const auto variants = snapshot_variants(); not variants.empty()) {
-                                // Re-acquire GIL (if originally held) while evaluating `source_fn` and `parser`.
-                                gil_release.reset();
-                                sidecars = collect_sidecar_targets(source_fn, override_options, variants, cur_key);
-                                gil_release.emplace();
-                                futures.reserve(sidecars.size());
-                                for (const auto& t: sidecars) {
-                                    futures.push_back(std::async(std::launch::async, [this, &name, &t] {
-                                        return compile_impl<false>(name, t.source, t.key, t.options);
-                                    }));
-                                }
-                            }
-                        }
-                        backend.compile(cur_source, entry.path, env, config, cur_options);
-                        entry.commit();
-                    }
-                    if constexpr (load) {
-                        if constexpr (requires { backend.load(entry.path, env, disk_cache); })
-                            result = backend.load(entry.path, env, disk_cache);
-                        else
-                            result = Backend::load(entry.path, env);
-                    } else {
-                        result = entry.path;
-                    }
-                    break;
-                } catch (const std::exception& error) {
-                    if (detail::disable_cache_fallback()) {
-                        first_error = std::current_exception();
-                        break;
-                    }
-                    entry.abandoned = dynamic_cast<const IOTimeoutError*>(&error) != nullptr or
-                                      std::string_view(error.what()).find("command timed out") != std::string_view::npos;
-                    disk_cache.report_error(entry.root_index, error);
-                    first_root = entry.root_index + 1;
-                    if (first_root == disk_cache.paths.size()) {
-                        first_error = std::current_exception();
-                        break;
-                    }
-                } catch (...) {
-                    first_error = std::current_exception();
-                    break;
+            if constexpr (not load) {
+                if (cur_source.empty()) {
+                    start_sidecars();
+                    return join_sidecars(true);
                 }
             }
 
-            for (auto& fut: futures) {
-                try {
-                    fut.get();
-                } catch (...) {
-                    if (not first_error)
-                        first_error = std::current_exception();
-                }
+            try {
+                auto result = compile_impl<load>(name, cur_source, cur_key, cur_options, start_sidecars);
+                join_sidecars(true);
+                return result;
+            } catch (...) {
+                join_sidecars(false);
+                throw;
             }
-            if (first_error)
-                std::rethrow_exception(first_error);
-            return result;
         }
     }
 
-    template <bool load>
+    template <bool load, typename OnMiss = detail::NoopOnMiss>
     auto compile_impl(const std::string& name, const std::string& source,
-                      const std::string& key, const CompilerOptions& options) const {
-        [[maybe_unused]] GilScopedRelease gil_release;
+                      const std::string& key, const CompilerOptions& options,
+                      OnMiss&& on_miss = {}) const {
+        std::optional<GilScopedRelease> gil_release(std::in_place);
         size_t first_root = 0;
         for (;;) {
             auto entry = disk_cache.entry(name, key, first_root);
+            if (not entry.hit) {
+                if constexpr (not std::same_as<std::remove_cvref_t<OnMiss>, detail::NoopOnMiss>) {
+                    gil_release.reset();
+                    on_miss();
+                    gil_release.emplace();
+                }
+            }
             try {
                 if (not entry.hit) {
                     backend.compile(source, entry.path, env, config, options);

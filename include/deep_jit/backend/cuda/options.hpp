@@ -36,6 +36,8 @@ struct CompilerOptions {
     std::vector<std::string> extra_nvcc_flags;
     std::optional<std::string> post_hook;
 
+    bool operator==(const CompilerOptions&) const = default;
+
     static CompilerOptions default_options(const Env& env, const Device& device) {
         const bool debug = env.get<bool>("JIT_DEBUG", false);
         const bool dump_asm = debug or env.get<bool>("JIT_DUMP_ASM", false);

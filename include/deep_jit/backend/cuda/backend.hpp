@@ -40,22 +40,12 @@ public:
                                                                        const cuda::Device& ref_device,
                                                                        const cuda::Device& target_device) {
         auto resolved = defaults.override_with(overrides);
-        const auto& selected = overrides.arch ? overrides.arch : defaults.arch;
-        if (not selected)
-            return resolved;
-        if (overrides.arch) {
-            if (*selected == ref_device.get_arch(false))
-                resolved.arch = target_device.get_arch(false);
-            else if (*selected == ref_device.get_arch(true))
+        if (resolved.arch) {
+            if (*resolved.arch == ref_device.get_arch(true))
                 resolved.arch = target_device.get_arch(true);
-            else if (*selected == ref_device.get_arch(true, true))
-                resolved.arch = target_device.get_arch(true, true);
-        } else {
-            if (*selected == ref_device.get_arch(true))
-                resolved.arch = target_device.get_arch(true);
-            else if (*selected == ref_device.get_arch(false))
+            else if (*resolved.arch == ref_device.get_arch(false))
                 resolved.arch = target_device.get_arch(false);
-            else if (*selected == ref_device.get_arch(true, true))
+            else if (*resolved.arch == ref_device.get_arch(true, true))
                 resolved.arch = target_device.get_arch(true, true);
         }
         return resolved;

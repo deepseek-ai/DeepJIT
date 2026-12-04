@@ -282,11 +282,12 @@ Passing an empty vector (`jit->register_variants({})`) clears registered variant
 When variants are registered, sidecar compilation is **enabled by default** (`JIT_COMPILE_VARIANTS=1`), triggered only when the current device's kernel misses the disk cache, and automatically restricted to variants sharing the current device's `arch_major` (avoiding cross-generation PTX incompatibilities). Set `DJ_JIT_COMPILE_VARIANTS=0` (or `<PREFIX>_JIT_COMPILE_VARIANTS=0`) before runtime initialization to ignore registered variants and compile only for the current device:
 
 - Existing `jit->compile(name, source, opts)` calls require no changes and automatically compile across all registered architectures (preserving family `f` vs concrete `a` suffixes).
-- Kernels whose generated source depends on `num_sms` or `clock_rate` can pass a `(const cuda::Device&) -> std::string` generator (returning `""` skips an unsupported device):
+- Kernels whose generated source depends on hardware properties declare only the needed `DeviceProperty` parameters (`cuda::NumSMs`, `cuda::ClockRate`, `cuda::SmemBytes`, `cuda::L2CacheBytes`, `cuda::ArchMajor`, `cuda::ArchMinor`), returning `""` to skip an unsupported device. `Runtime` deduplicates identical property combinations across variants before generating or parsing sources:
 
 ```cpp
-const auto kernel = jit->compile("my_kernel", [&](const deep_jit::cuda::Device& d) {
-    return format_source(d.get_num_sms(), d.get_clock_rate());
+const auto kernel = jit->compile("my_kernel", [&](const deep_jit::cuda::NumSMs num_sms,
+                                                  const deep_jit::cuda::ClockRate clock_rate) {
+    return format_source(num_sms, clock_rate);
 });
 ```
 

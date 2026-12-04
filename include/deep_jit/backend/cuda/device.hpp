@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <format>
 #include <optional>
 #include <string>
 #include <utility>
@@ -30,12 +31,12 @@ public:
     // Optional-field mirror of the hardware properties exposed by Device.
     // Unset fields inherit from the base Device in `with(...)`.
     struct Properties {
-        std::optional<int> arch_major;
-        std::optional<int> arch_minor;
-        std::optional<int> num_sms;
-        std::optional<int> num_l2_cache_bytes;
-        std::optional<int> num_smem_bytes;
-        std::optional<int64_t> clock_rate;  // Exact Hz
+        std::optional<int> arch_major{};
+        std::optional<int> arch_minor{};
+        std::optional<int> num_sms{};
+        std::optional<int> num_l2_cache_bytes{};
+        std::optional<int> num_smem_bytes{};
+        std::optional<int64_t> clock_rate{};  // Exact Hz
     };
 
 private:
@@ -117,4 +118,34 @@ public:
     }
 };
 
+// Strongly-typed wrapper around a single `Device` getter (e.g. `NumSMs`, `ClockRate`).
+// Taking `DeviceProperty` parameters in a variant callback lets `Runtime` deduplicate
+// identical property combinations across variants before generating or parsing sources.
+template <auto Getter>
+struct DeviceProperty {
+    using Value = std::invoke_result_t<decltype(Getter), const Device&>;
+    Value value{};
+
+    constexpr DeviceProperty() = default;
+    constexpr explicit DeviceProperty(const Value value) noexcept : value(value) {}
+    constexpr operator Value() const noexcept { return value; }
+    constexpr bool operator==(const DeviceProperty&) const noexcept = default;
+    [[nodiscard]] static DeviceProperty from(const Device& dev) { return DeviceProperty((dev.*Getter)()); }
+};
+
+using ArchMajor = DeviceProperty<&Device::get_arch_major>;
+using ArchMinor = DeviceProperty<&Device::get_arch_minor>;
+using NumSMs = DeviceProperty<&Device::get_num_sms>;
+using L2CacheBytes = DeviceProperty<&Device::get_num_l2_cache_bytes>;
+using SmemBytes = DeviceProperty<&Device::get_num_smem_bytes>;
+using ClockRate = DeviceProperty<&Device::get_clock_rate>;
+
 }  // namespace deep_jit::cuda
+
+template <auto Getter>
+struct std::formatter<deep_jit::cuda::DeviceProperty<Getter>>
+    : std::formatter<typename deep_jit::cuda::DeviceProperty<Getter>::Value> {
+    auto format(const deep_jit::cuda::DeviceProperty<Getter>& prop, auto& ctx) const {
+        return std::formatter<typename deep_jit::cuda::DeviceProperty<Getter>::Value>::format(prop.value, ctx);
+    }
+};
