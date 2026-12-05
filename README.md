@@ -264,6 +264,35 @@ const std::string concrete_arch = jit->device.get_arch(false);
 
 A runtime snapshots the current CUDA device when its default architecture is initialized. Use a separate runtime per CUDA device, construct and use it while that device is current, and do not move a loaded kernel between device contexts.
 
+### CUDA device variants
+
+To compile kernels for additional CUDA hardware targets alongside the current device (differing in SM architecture, SM count, or exact clock rate), register target `cuda::Device` instances in one place with `register_variants()`:
+
+```cpp
+jit->register_variants({
+    jit->device.with({.arch_major = 8, .arch_minor = 0, .num_sms = 108, .clock_rate = 1410'000'000}),
+    jit->device.with({.arch_major = 8, .arch_minor = 6, .num_sms = 84,  .clock_rate = 1800'000'000}),
+    jit->device.with({.arch_major = 9, .arch_minor = 0, .num_sms = 132, .clock_rate = 1980'000'000}),
+    jit->device.with({.arch_major = 10, .arch_minor = 0, .num_sms = 132, .clock_rate = 1980'000'000}),
+});
+```
+
+Passing an empty vector (`jit->register_variants({})`) clears registered variants and restores single-device compilation.
+
+When variants are registered, sidecar compilation is **enabled by default** (`JIT_COMPILE_VARIANTS=1`), triggered only when the current device's kernel misses the disk cache, and automatically restricted to variants sharing the current device's `arch_major` (avoiding cross-generation PTX incompatibilities). Set `DJ_JIT_COMPILE_VARIANTS=0` (or `<PREFIX>_JIT_COMPILE_VARIANTS=0`) before runtime initialization to ignore registered variants and compile only for the current device:
+
+- Existing `jit->compile(name, source, opts)` calls require no changes and automatically compile across all registered architectures (preserving family `f` vs concrete `a` suffixes).
+- Kernels whose generated source depends on hardware properties declare only the needed `DeviceProperty` parameters (`cuda::NumSMs`, `cuda::ClockRate`, `cuda::SmemBytes`, `cuda::L2CacheBytes`, `cuda::ArchMajor`, `cuda::ArchMinor`), returning `""` to skip an unsupported device. `Runtime` deduplicates identical property combinations across variants before generating or parsing sources:
+
+```cpp
+const auto kernel = jit->compile("my_kernel", [&](const deep_jit::cuda::NumSMs num_sms,
+                                                  const deep_jit::cuda::ClockRate clock_rate) {
+    return format_source(num_sms, clock_rate);
+});
+```
+
+Each unique `(source, options)` target is deduplicated by cache key and compiled as a standalone `kernel.cubin` under its canonical single-arch cache entry (scheduled through `Precompiler` under `JIT_DRY_RUN=1`, or in parallel worker threads otherwise). Jobs without `register_variants()` hit these entries directly.
+
 ### Post hook
 
 `CompilerOptions::post_hook` selects one optional Python file under `Config::python_library_root`. For example:
@@ -296,7 +325,7 @@ A hook must be deterministic for a given input CUBIN and tracked signature. Impo
 The CUDA cache digest is built, in order, from:
 
 1. `Config::extra_signature`.
-2. The hash of the complete `nvcc --version` output.
+2. The hash of the normalized `nvcc --version` output (excluding the host build-timestamp line `Built on ...` so identical CUDA releases on x86_64 and aarch64 share CUBIN cache keys).
 3. The effective compiler flags returned by `CompilerOptions::get_flags()`. Paths in `Config::include_dirs` are intentionally excluded, while any `-I...` placed directly in `nvcc_flags` or `extra_nvcc_flags` remains part of the digest.
 4. The selected `post_hook` path and file-content hash.
 5. The parser digest of the source and its tracked include tree.
@@ -382,6 +411,7 @@ Set JIT environment variables before the first runtime construction (normally be
 | `JIT_DUMP_ASM` | `0`                             | Generates CUDA PTX/SASS or Ascend assembly artifacts on a cache miss. |
 | `JIT_DUMP_PTX` | `0`                             | Generates a PTX artifact on a cache miss. |
 | `JIT_DUMP_SASS` | `0`                             | Generates a SASS artifact on a cache miss. |
+| `JIT_COMPILE_VARIANTS` | `1`                             | Compiles sidecar CUDA targets registered via `register_variants()`; set to `0` to ignore registered variants and compile only for the current device. |
 
 CUDA toolkit and cache discovery also use these standard environment variables:
 
