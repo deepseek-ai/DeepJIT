@@ -200,7 +200,6 @@ namespace deep_jit::ascend {
 class AicpuBootstrap {
     std::filesystem::path directory_;
     std::string loader_library;
-    aclrtFuncHandle loader_handle = nullptr;
     aclrtStream loader_stream = nullptr;
     void* result_buffer = nullptr;
     mutable std::mutex loader_mutex;
@@ -244,8 +243,6 @@ public:
     AicpuBootstrap(const AicpuBootstrap&) = delete;
     AicpuBootstrap& operator=(const AicpuBootstrap&) = delete;
 
-    // Return the loader kernel handle used to dispatch AICPU requests.
-    aclrtFuncHandle get_loader_handle() const { return loader_handle; }
     const std::filesystem::path& get_directory() const { return directory_; }
 
     // Register one ACL entry per AICPU symbol so CANN runtime logs carry the kernel name (the loader is still the same).
@@ -293,7 +290,6 @@ public:
             const auto separator = bin_hash.find('=');
             DJ_HOST_ASSERT(separator != std::string::npos and separator > 0, "invalid AICPU bootstrap bin_hash.cfg");
             loader_library = bin_hash.substr(0, separator);
-            loader_handle = get_kernel_handle(aicpu::entry);
         } catch (...) {
             release();
             throw;
@@ -303,6 +299,7 @@ public:
     // Execute a loader request synchronously, serializing access to the shared result buffer.
     aicpu::LoaderResult execute(aicpu::LoaderRequest request) const {
         [[maybe_unused]] GilScopedRelease gil_release;
+        const auto loader_handle = get_kernel_handle(aicpu::entry);
         const std::lock_guard lock(loader_mutex);
         DJ_HOST_ASSERT(loader_healthy, "AICPU loader is unavailable after an ACL failure");
         request.result = reinterpret_cast<uint64_t>(result_buffer);
