@@ -16,6 +16,8 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <deep_jit/backend/ascend/aicpu/bootstrap_abi.hpp>
@@ -27,6 +29,7 @@
 #include <deep_jit/utils/filesystem.hpp>
 #include <deep_jit/utils/gil.hpp>
 #include <deep_jit/utils/hash.hpp>
+#include <deep_jit/utils/json.hpp>
 #include <deep_jit/utils/str.hpp>
 
 extern char** environ;
@@ -196,12 +199,13 @@ namespace deep_jit::ascend {
 // and handles one request per launch. JIT kernels can access that process's Jetty mappings.
 class AicpuBootstrap {
     std::filesystem::path directory_;
-    aclrtBinHandle binary_handle = nullptr;
+    std::string loader_library;
     aclrtFuncHandle loader_handle = nullptr;
     aclrtStream loader_stream = nullptr;
     void* result_buffer = nullptr;
     mutable std::mutex loader_mutex;
     mutable bool loader_healthy = true;
+    mutable std::unordered_map<std::string, std::pair<aclrtBinHandle, aclrtFuncHandle>> kernel_handles;
 
     void release() noexcept {
         // We intentionally skip unlinking loader.so from the device filesystem to prevent
@@ -223,11 +227,13 @@ class AicpuBootstrap {
                 driver::lazy_aclrtFree(result_buffer);
         } catch (...) {
         }
-        try {
-            if (binary_handle != nullptr)
-                driver::lazy_aclrtBinaryUnLoad(binary_handle);
-        } catch (...) {
+        for (const auto& [name, handle] : kernel_handles) {
+            try {
+                driver::lazy_aclrtBinaryUnLoad(handle.first);
+            } catch (...) {
+            }
         }
+        kernel_handles.clear();
         // remove_all does not follow the shadow's links into the installed toolkit.
         std::error_code error;
         std::filesystem::remove_all(directory_, error);
@@ -242,6 +248,34 @@ public:
     aclrtFuncHandle get_loader_handle() const { return loader_handle; }
     const std::filesystem::path& get_directory() const { return directory_; }
 
+    // Register one ACL entry per AICPU symbol so CANN runtime logs carry the kernel name (the loader is still the same).
+    aclrtFuncHandle get_kernel_handle(const std::string& name) const {
+        const std::lock_guard lock(loader_mutex);
+        if (const auto it = kernel_handles.find(name); it != kernel_handles.end())
+            return it->second.second;
+
+        const auto config = directory_ / "shadow/conf/bootstrap.json";
+        const json spec = json::object_t{{name, json::object_t{{"opInfo", json::object_t{
+            {"functionName", aicpu::entry}, {"kernelSo", loader_library}, {"opKernelLib", "AICPUKernel"},
+        }}}}};
+        {
+            std::ofstream output(config, std::ios::binary);
+            DJ_HOST_ASSERT((output << spec.dump()).flush(), "failed to write AICPU kernel config: {}", config.string());
+        }
+        aclrtBinaryLoadOption option{.type = ACL_RT_BINARY_LOAD_OPT_CPU_KERNEL_MODE, .value = {.cpuKernelMode = 0}};
+        aclrtBinaryLoadOptions options{&option, 1};
+        aclrtBinHandle binary = nullptr;
+        DJ_ACL_CHECK(driver::lazy_aclrtBinaryLoadFromFile(config.c_str(), &options, &binary));
+        try {
+            aclrtFuncHandle function = nullptr;
+            DJ_ACL_CHECK(driver::lazy_aclrtBinaryGetFunction(binary, name.c_str(), &function));
+            return kernel_handles.emplace(name, std::pair{binary, function}).first->second.second;
+        } catch (...) {
+            driver::lazy_aclrtBinaryUnLoad(binary);
+            throw;
+        }
+    }
+
     explicit AicpuBootstrap(const std::filesystem::path& cann, const DiskCache& cache) {
         int device;
         DJ_ACL_CHECK(driver::lazy_aclrtGetDevice(&device));
@@ -255,14 +289,11 @@ public:
             DJ_ACL_CHECK(driver::lazy_aclrtMalloc(&result_buffer, sizeof(aicpu::LoaderResult), ACL_MEM_MALLOC_HUGE_FIRST));
             const auto loader = aicpu::build_loader(cann, cache);
             aicpu::deploy_loader(cann, directory_, loader, device);
-            // We can use mode 0 to register the deployed library's entry
-            const auto config = directory_ / "shadow/conf/bootstrap.json";
-            aclrtBinaryLoadOption option{};
-            option.type = ACL_RT_BINARY_LOAD_OPT_CPU_KERNEL_MODE;
-            option.value.cpuKernelMode = 0;
-            aclrtBinaryLoadOptions options{&option, 1};
-            DJ_ACL_CHECK(driver::lazy_aclrtBinaryLoadFromFile(config.c_str(), &options, &binary_handle));
-            DJ_ACL_CHECK(driver::lazy_aclrtBinaryGetFunction(binary_handle, aicpu::entry, &loader_handle));
+            const auto bin_hash = read(directory_ / "shadow/build/aicpu_kernels_device/bin_hash.cfg");
+            const auto separator = bin_hash.find('=');
+            DJ_HOST_ASSERT(separator != std::string::npos and separator > 0, "invalid AICPU bootstrap bin_hash.cfg");
+            loader_library = bin_hash.substr(0, separator);
+            loader_handle = get_kernel_handle(aicpu::entry);
         } catch (...) {
             release();
             throw;
