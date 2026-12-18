@@ -204,9 +204,9 @@ public:
         kernel->aicpu = is_aicpu;
         if (is_aicpu) {
             DJ_HOST_ASSERT(bootstrap != nullptr, "AICPU kernels require an Ascend backend bootstrap");
-            kernel->aicpu_module = bootstrap->load(binary_path, kernel_names.front() + "_interface");
-            kernel->kernel_handle = bootstrap->get_kernel_handle(kernel_names.front());
             kernel->aicpu_bootstrap = std::move(bootstrap);
+            kernel->aicpu_module = kernel->aicpu_bootstrap->load(binary_path, kernel_names.front() + "_interface");
+            kernel->kernel_handle = kernel->aicpu_bootstrap->get_kernel_handle(kernel_names.front());
         } else {
             DJ_ACL_CHECK(driver::lazy_aclrtBinaryLoadFromData(
                 data.data(), data.size(), nullptr, &kernel->binary_handle));
@@ -309,7 +309,7 @@ public:
         try {
             // Release the GIL while synchronizing the device and unloading the kernel.
             [[maybe_unused]] GilScopedRelease gil_release;
-            if (aicpu_module != 0 and aicpu_bootstrap != nullptr)
+            if (aicpu_bootstrap != nullptr and aicpu_module != 0)
                 aicpu_bootstrap->unload(aicpu_module);
             else if (binary_handle != nullptr)
                 DJ_ACL_CHECK(driver::lazy_aclrtBinaryUnLoad(binary_handle));
