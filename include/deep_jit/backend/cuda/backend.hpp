@@ -6,6 +6,7 @@
 #include <optional>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -32,12 +33,47 @@ public:
     using CompilerOptions = cuda::CompilerOptions;
     using LaunchOptions = cuda::LaunchOptions;
 
+    // Resolve options for a variant device, preserving whether the caller selected
+    // family (`f`), concrete (`a`), number-only, or an explicit fixed architecture.
+    [[nodiscard]] static cuda::CompilerOptions resolve_variant_options(const cuda::CompilerOptions& defaults,
+                                                                       const cuda::CompilerOptions& overrides,
+                                                                       const cuda::Device& ref_device,
+                                                                       const cuda::Device& target_device) {
+        auto resolved = defaults.override_with(overrides);
+        if (resolved.arch) {
+            if (*resolved.arch == ref_device.get_arch(true))
+                resolved.arch = target_device.get_arch(true);
+            else if (*resolved.arch == ref_device.get_arch(false))
+                resolved.arch = target_device.get_arch(false);
+            else if (*resolved.arch == ref_device.get_arch(true, true))
+                resolved.arch = target_device.get_arch(true, true);
+        }
+        return resolved;
+    }
+
     struct CompilerInfo {
         std::filesystem::path path;
         std::string version;
 
+        // Drop host build-timestamp lines ("Built on ...") so identical CUDA releases
+        // built on different host architectures (e.g. x86_64 and aarch64) share cache keys.
+        [[nodiscard]] static std::string normalize_version(const std::string& raw) {
+            std::string normalized;
+            normalized.reserve(raw.size());
+            size_t pos = 0;
+            while (pos < raw.size()) {
+                const size_t next = raw.find('\n', pos);
+                const size_t end = (next == std::string::npos) ? raw.size() : next + 1;
+                const auto line = std::string_view(raw).substr(pos, end - pos);
+                if (not line.starts_with("Built on "))
+                    normalized.append(line);
+                pos = end;
+            }
+            return normalized.empty() ? raw : normalized;
+        }
+
         [[nodiscard]] std::string get_hash() const {
-            return hash::get_hex_digest(version);
+            return hash::get_hex_digest(normalize_version(version));
         }
 
         [[nodiscard]] json to_json() const {

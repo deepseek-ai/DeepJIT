@@ -34,6 +34,8 @@ struct CompilerOptions {
     std::vector<std::string> extra_aicpu_flags;
     std::vector<std::string> extra_aicpu_linker_flags;
 
+    bool operator==(const CompilerOptions&) const = default;
+
     static CompilerOptions default_options(const Env& env, Device& device) {
         return {
             .aicpu = false,
