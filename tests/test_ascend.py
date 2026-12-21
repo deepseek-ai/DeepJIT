@@ -212,7 +212,7 @@ def validate_direct_cache_publication(module_path, temporary_dir):
         assert len(lines) == 1, output
         winners.append(lines[0].removeprefix('WINNER='))
     assert len(set(winners)) == 1
-    final_path = cache_root / 'cache/atomic_publication.digest'
+    final_path = cache_root / 'cache_v2/atomic_publication/di/digest'
     assert (final_path / '.committed').is_file()
     assert (final_path / 'owner_a').read_text() == winners[0]
     assert (final_path / 'owner_b').read_text() == winners[0]

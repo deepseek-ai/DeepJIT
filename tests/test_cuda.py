@@ -198,7 +198,7 @@ assert not torch.cuda.is_initialized()
         timeout=300,
     )
     if int(os.environ['DEEP_JIT_TEST_DEVICE_COUNT']) > 0:
-        assert (fork_cache / 'cache').is_dir(), 'forked children did not compile through the lazy runtime'
+        assert (fork_cache / 'cache_v2').is_dir(), 'forked children did not compile through the lazy runtime'
 
 
 def validate_header_self_containment(temporary_dir):
@@ -450,9 +450,8 @@ def validate_multiprocess_cache(module_path, temporary_dir):
         expected_pairs = set(cases)
         artifacts_by_case = {}
         for tag, bias, artifact in records:
-            assert artifact.parent == cache_root / 'cache', artifact
-            artifact_tag, digest = artifact.name.rsplit('.', 1)
-            assert artifact_tag == tag, artifact
+            digest = artifact.name
+            assert artifact == cache_root / 'cache_v2' / tag / digest[:2] / digest, artifact
             assert len(digest) == 32 and all(character in '0123456789abcdef' for character in digest), artifact
             assert (artifact / '.committed').is_file(), artifact
             assert (artifact / 'kernel.cu').is_file(), artifact
@@ -464,10 +463,10 @@ def validate_multiprocess_cache(module_path, temporary_dir):
 
         assert set(artifacts_by_case) == expected_pairs, artifacts_by_case
         assert all(len(paths) == 1 for paths in artifacts_by_case.values()), artifacts_by_case
-        assert len(list((cache_root / 'cache').iterdir())) == len(expected_pairs)
+        assert len(list(cache_root.glob('cache_v2/*/*/*'))) == len(expected_pairs)
         if scenario_name == 'mixed_keys':
             digests = {
-                case: next(iter(paths)).name.rsplit('.', 1)[1]
+                case: next(iter(paths)).name
                 for case, paths in artifacts_by_case.items()
             }
             assert digests[('process_cache_a', 89)] == digests[('process_cache_b', 89)], digests
@@ -510,7 +509,7 @@ def validate_direct_disk_cache_publication(module_path, temporary_dir):
     coordination_dir = temporary_dir / 'direct_disk_cache_coordination'
     coordination_dir.mkdir()
     start_path = coordination_dir / 'start'
-    final_path = cache_root / 'cache' / 'atomic_publication.digest'
+    final_path = cache_root / 'cache_v2/atomic_publication/di/digest'
     processes = []
 
     try:
@@ -569,7 +568,7 @@ def validate_crashed_disk_cache_writer(module_path, temporary_dir):
     coordination_dir.mkdir()
     ready_path = coordination_dir / 'crashed_ready'
     blocked_start_path = coordination_dir / 'blocked_start'
-    final_path = cache_root / 'cache' / 'atomic_publication.digest'
+    final_path = cache_root / 'cache_v2/atomic_publication/di/digest'
     command = [
         sys.executable,
         str(TEST_CUDA_PROJECT / 'scripts' / 'disk_cache_process.py'),
@@ -628,11 +627,8 @@ def validate_crashed_disk_cache_writer(module_path, temporary_dir):
 
 
 def validate_artifacts(cache_root):
-    cache_dir = cache_root / 'cache'
-    cache_entries = sorted(cache_dir.iterdir())
-    assert all(path.is_dir() for path in cache_entries), cache_entries
-    artifacts = cache_entries
-    tags = [artifact.name.rsplit('.', 1)[0] for artifact in artifacts]
+    artifacts = sorted(cache_root.glob('cache_v2/*/*/*'))
+    tags = [artifact.parents[1].name for artifact in artifacts]
     assert Counter(tags) == Counter({
         'cluster_shared_memory': 1,
         'compiler_options': 1,
@@ -673,7 +669,8 @@ def validate_artifacts(cache_root):
     metadata_by_artifact = {}
     hook_artifacts = {}
     for artifact in artifacts:
-        tag, digest = artifact.name.rsplit('.', 1)
+        tag, digest = artifact.parents[1].name, artifact.name
+        assert artifact.parent.name == digest[:2], artifact
         assert tag.replace('_', '').isalnum(), artifact
         assert len(digest) == 32 and all(character in '0123456789abcdef' for character in digest), artifact
         assert (artifact / '.committed').is_file(), artifact
@@ -685,7 +682,7 @@ def validate_artifacts(cache_root):
         metadata_by_artifact[artifact] = metadata
         assert set(metadata) == required_metadata_keys, metadata
         assert set(metadata['config']) == {
-            'python_library_root', 'extra_signature', 'include_dirs', 'include_prefixes'
+            'python_library_root', 'extra_signature', 'include_dirs', 'include_prefixes', 'extra'
         }, metadata
         assert set(metadata['compiler_info']) == {'path', 'version'}, metadata
         assert set(metadata['compiler_options']) == required_option_keys, metadata
@@ -730,7 +727,7 @@ def validate_artifacts(cache_root):
             hook_artifacts[metadata['compiler_options']['post_hook']] = artifact
 
     compiler_options_artifact = next(
-        artifact for artifact in artifacts if artifact.name.startswith('compiler_options.'))
+        artifact for artifact in artifacts if artifact.parents[1].name == 'compiler_options')
     compiler_options_metadata = metadata_by_artifact[compiler_options_artifact]
     compiler_options = compiler_options_metadata['compiler_options']
     assert compiler_options['optimize_level'] == '0', compiler_options
@@ -741,7 +738,7 @@ def validate_artifacts(cache_root):
     for flag in ('-O0', '--compiler-options=-O0', '--use_fast_math', '--generate-line-info', '-DTEST_OPTION=17'):
         assert flag in command, compiler_options_metadata
 
-    dump_artifact = next(artifact for artifact in artifacts if artifact.name.startswith('launch_overhead.'))
+    dump_artifact = next(artifact for artifact in artifacts if artifact.parents[1].name == 'launch_overhead')
     dump_options = metadata_by_artifact[dump_artifact]['compiler_options']
     assert dump_options['dump_ptx'] is True, dump_options
 

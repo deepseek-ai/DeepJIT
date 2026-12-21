@@ -419,6 +419,10 @@ void test_command_and_uuid() {
     }
 }
 
+fs::path cache_artifact(const fs::path& root, const std::string& tag, const std::string& digest) {
+    return root / "cache_v2" / tag / digest.substr(0, 2) / digest;
+}
+
 void test_disk_cache(const fs::path& cache_root) {
     const auto root = cache_root / "disk_cache";
     const auto primary = root / "primary";
@@ -441,6 +445,7 @@ void test_disk_cache(const fs::path& cache_root) {
         DJ_HOST_ASSERT(not entry.hit);
         deep_jit::write_file_sync(entry.path / "payload", "complete");
         committed_path = entry.commit();
+        DJ_HOST_ASSERT(committed_path == primary / "cache_v2/committed/di/digest");
         DJ_HOST_ASSERT(entry.commit() == committed_path, "cache commit must be idempotent");
     }
     DJ_HOST_ASSERT(fs::is_regular_file(committed_path / deep_jit::kCommitFileName));
@@ -2554,7 +2559,7 @@ void test_secondary_disk_cache(const fs::path& cache_root) {
     DJ_HOST_ASSERT(artifact == expected_artifact, "runtime did not reuse the secondary cache entry");
     DJ_HOST_ASSERT(launch_value(*runtime, runtime->compile("template_add", source), 4) == 5,
                    "kernel loaded from the secondary cache root did not launch");
-    DJ_HOST_ASSERT(not fs::exists(primary_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(primary_cache / "cache_v2"),
                    "secondary cache hit unexpectedly wrote to the primary cache root");
     unset_env("SECONDARY_LOOKUP_JIT_CACHE_DIR");
 }
@@ -2824,8 +2829,8 @@ void test_post_hook(Runtime& runtime, const fs::path& cache_root) {
     DJ_HOST_ASSERT(failing_options.get_post_hook_hash(runtime.config) != hook_hash,
                    "different post hooks must have different hashes");
     const auto effective_failing_options = runtime.default_compiler_options.override_with(failing_options);
-    const auto failing_artifact = runtime.disk_cache.paths.front() / "cache" /
-        std::format("failing_post_hook.{}", runtime.cache_key(source, effective_failing_options));
+    const auto failing_artifact = cache_artifact(
+        runtime.disk_cache.paths.front(), "failing_post_hook", runtime.cache_key(source, effective_failing_options));
 
     const auto hook_root_a = cache_root / "hook_root_a";
     const auto hook_root_b = cache_root / "hook_root_b";
@@ -3020,8 +3025,8 @@ void test_ptxas_checks(const fs::path& cache_root) {
     set_env("DEEP_JIT_TEST_PTXAS_OUTPUT", "ptxas warning : Register is SPILLED   TO LOCAL MEMORY in function 'kernel'");
     check_artifact(ptxas_runtime->compile_without_load("a_spill_is_not_local_memory_usage", source, local_memory_check), source);
     const auto spill_options = ptxas_runtime->default_compiler_options.override_with(spill_check);
-    const auto spill_artifact = ptxas_cache / "cache" /
-        std::format("register_spill.{}", ptxas_runtime->cache_key(source, spill_options));
+    const auto spill_artifact = cache_artifact(
+        ptxas_cache, "register_spill", ptxas_runtime->cache_key(source, spill_options));
     expect_failure(
         [&] { ptxas_runtime->compile_without_load("register_spill", source, spill_check); },
         "register spills");
@@ -3030,8 +3035,8 @@ void test_ptxas_checks(const fs::path& cache_root) {
 
     set_env("DEEP_JIT_TEST_PTXAS_OUTPUT", "PTXAS WARNING : LOCAL   MEMORY USED for function 'kernel'");
     const auto local_options = ptxas_runtime->default_compiler_options.override_with(local_memory_check);
-    const auto local_artifact = ptxas_cache / "cache" /
-        std::format("local_memory.{}", ptxas_runtime->cache_key(source, local_options));
+    const auto local_artifact = cache_artifact(
+        ptxas_cache, "local_memory", ptxas_runtime->cache_key(source, local_options));
     expect_failure(
         [&] { ptxas_runtime->compile_without_load("local_memory", source, local_memory_check); },
         "local memory usage");
@@ -3044,8 +3049,8 @@ void test_ptxas_checks(const fs::path& cache_root) {
 
 void test_compiler_failure_cleanup(Runtime& runtime, const fs::path& cache_root) {
     const std::string source = "extern \"C\" __global__ void invalid_cuda_source( {\n";
-    const auto artifact = runtime.disk_cache.paths.front() / "cache" /
-        std::format("invalid_cuda_source.{}", runtime.cache_key(source, runtime.default_compiler_options));
+    const auto artifact = cache_artifact(
+        runtime.disk_cache.paths.front(), "invalid_cuda_source", runtime.cache_key(source, runtime.default_compiler_options));
     expect_failure(
         [&] { runtime.compile_without_load("invalid_cuda_source", source); },
         "command failed with exit code");
@@ -3083,7 +3088,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
     expect_failure(
         [&] { failing_after_cubin_runtime->compile_without_load("failed_after_cubin", source); },
         "command failed with exit code 37");
-    DJ_HOST_ASSERT(not fs::exists(failing_after_cubin_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(failing_after_cubin_cache / "cache_v2"),
                    "failed compiler output published a cache artifact");
     check_tmp_is_empty(failing_after_cubin_cache);
     write_executable(
@@ -3111,7 +3116,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
     expect_failure(
         [&] { no_cubin_runtime->compile_without_load("missing_cubin_output", source); },
         "NVCC did not produce a valid CUBIN");
-    DJ_HOST_ASSERT(not fs::exists(no_cubin_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(no_cubin_cache / "cache_v2"),
                    "missing CUBIN output published a cache artifact");
     check_tmp_is_empty(no_cubin_cache);
     write_executable(
@@ -3129,7 +3134,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
     expect_failure(
         [&] { no_cubin_runtime->compile_without_load("missing_cubin_output", source); },
         "NVCC did not produce a valid CUBIN");
-    DJ_HOST_ASSERT(not fs::exists(no_cubin_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(no_cubin_cache / "cache_v2"),
                    "empty CUBIN output published a cache artifact");
     check_tmp_is_empty(no_cubin_cache);
     write_executable(
@@ -3168,7 +3173,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
                 "missing_ptx_output", source, CompilerOptions {.dump_ptx = true});
         },
         "NVCC did not produce a valid PTX");
-    DJ_HOST_ASSERT(not fs::exists(no_ptx_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(no_ptx_cache / "cache_v2"),
                    "missing PTX output published a cache artifact");
     check_tmp_is_empty(no_ptx_cache);
     write_executable(
@@ -3199,7 +3204,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
                 "missing_ptx_output", source, CompilerOptions {.dump_ptx = true});
         },
         "NVCC did not produce a valid PTX");
-    DJ_HOST_ASSERT(not fs::exists(no_ptx_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(no_ptx_cache / "cache_v2"),
                    "empty PTX output published a cache artifact");
     check_tmp_is_empty(no_ptx_cache);
     write_executable(
@@ -3230,8 +3235,8 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
     const CompilerOptions metadata_options {.post_hook = "hooks/metadata_conflict.py"};
     const auto effective_metadata_options =
         metadata_runtime->default_compiler_options.override_with(metadata_options);
-    const auto metadata_artifact = metadata_cache / "cache" /
-        std::format("metadata_failure.{}", metadata_runtime->cache_key(source, effective_metadata_options));
+    const auto metadata_artifact = cache_artifact(
+        metadata_cache, "metadata_failure", metadata_runtime->cache_key(source, effective_metadata_options));
     expect_failure(
         [&] { metadata_runtime->compile_without_load("metadata_failure", source, metadata_options); },
         "failed to open for writing");
@@ -3261,7 +3266,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
                 "empty_sass_output", source, CompilerOptions {.dump_sass = true});
         },
         "cuobjdump did not produce valid SASS");
-    DJ_HOST_ASSERT(not fs::exists(empty_sass_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(empty_sass_cache / "cache_v2"),
                    "empty SASS output published a cache artifact");
     check_tmp_is_empty(empty_sass_cache);
     write_executable(
@@ -3283,7 +3288,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
                 "missing_cuobjdump", source, CompilerOptions {.dump_sass = true});
         },
         "toolkit.cuobjdump.has_value()");
-    DJ_HOST_ASSERT(not fs::exists(missing_cuobjdump_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(missing_cuobjdump_cache / "cache_v2"),
                    "missing cuobjdump published a cache artifact");
     check_tmp_is_empty(missing_cuobjdump_cache);
     missing_cuobjdump_runtime->backend.toolkit.cuobjdump = runtime.backend.toolkit.cuobjdump;

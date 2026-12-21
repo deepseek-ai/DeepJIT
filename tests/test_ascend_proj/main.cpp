@@ -126,13 +126,12 @@ void check_tmp_is_empty(const fs::path& cache_root) {
 
 std::vector<fs::path> get_bootstrap_cache_entries(const fs::path& cache_root) {
     std::vector<fs::path> entries;
-    const auto cache_dir = cache_root / "cache";
+    const auto cache_dir = cache_root / "cache_v2/aicpu_bootstrap";
     if (not fs::is_directory(cache_dir))
         return entries;
-    for (const auto& entry: fs::directory_iterator(cache_dir)) {
-        if (entry.path().filename().string().starts_with("aicpu_bootstrap."))
+    for (const auto& prefix: fs::directory_iterator(cache_dir))
+        for (const auto& entry: fs::directory_iterator(prefix))
             entries.push_back(entry.path());
-    }
     std::ranges::sort(entries);
     return entries;
 }
@@ -845,7 +844,7 @@ void test_secondary_cache(const fs::path& cache_root) {
     const auto reader = make_runtime(
         get_test_project_dir() / "include_original", "SECONDARY_READER", "secondary-cache");
     DJ_HOST_ASSERT(reader->compile_without_load("secondary_cache", source) == secondary_artifact);
-    DJ_HOST_ASSERT(not fs::exists(primary / "cache"));
+    DJ_HOST_ASSERT(not fs::exists(primary / "cache_v2"));
     unset_env("SECONDARY_WRITER_JIT_CACHE_DIR");
     unset_env("SECONDARY_READER_JIT_CACHE_DIR");
 }

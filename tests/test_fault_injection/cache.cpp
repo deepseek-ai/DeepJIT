@@ -190,11 +190,21 @@ int main(int argc, char** argv) {
         write_file_sync(entry.path / "binary", "data");
         assert(read(entry.commit() / ".committed").empty());
     }
-    assert(cache.entry("kernel", "key").hit);
+    const auto published = root / "cache/cache_v2/kernel/ke/key";
+    assert(cache.entry("kernel", "key").path == published);
+    assert(not std::filesystem::exists(root / "cache/cache"));
     const auto legacy = root / "legacy/cache/kernel.key";
     make_dirs(legacy);
     write_file_sync(legacy / ".committed", "");
-    assert(DiskCache({root / "legacy"}).entry("kernel", "key").hit);
+    DiskCache mixed({root / "legacy", root / "cache"});
+    assert(mixed.entry("kernel", "key").path == legacy);
+    assert(not std::filesystem::exists(root / "legacy/cache_v2"));
+    const auto current = root / "legacy/cache_v2/kernel/ke/key";
+    make_dirs(current);
+    assert(mixed.entry("kernel", "key").path == legacy);
+    write_file_sync(current / ".committed", "");
+    assert(mixed.entry("kernel", "key").path == current);
+    assert(mixed.entry("kernel", "key", 1).path == published);
 
     for (const auto* name : {"rename_error"}) {
         DiskCache broken({root / name});
@@ -218,7 +228,7 @@ int main(int argc, char** argv) {
         write_file_sync(original / "binary", truncate ? "con" : "xxxxxxxx");
         Runtime<FakeBackend> reader(Config(root, "FAULT"));
         assert(reader.compile("kernel", "contents")->data == "contents");
-        assert(std::filesystem::exists(test_root / "secondary/cache"));
+        assert(std::filesystem::exists(test_root / "secondary/cache_v2"));
     }
 
     // Lookup succeeds; the subsequent load read fails halfway.
@@ -230,7 +240,7 @@ int main(int argc, char** argv) {
         load_fault = mode;
         Runtime<FakeBackend> reader(Config(root, "FAULT"));
         assert(reader.compile("kernel", "contents")->data == "contents");
-        assert(std::filesystem::exists(test_root / "secondary/cache"));
+        assert(std::filesystem::exists(test_root / "secondary/cache_v2"));
         if (mode == 2) {
             release_read = true;
             while (not read_done) std::this_thread::sleep_for(1ms);
@@ -246,7 +256,7 @@ int main(int argc, char** argv) {
     {
         Runtime<FakeBackend> writer(Config(root, "FAULT"));
         assert(writer.compile("kernel", "contents")->data == "contents");
-        assert(std::filesystem::exists(write_root / "secondary/cache"));
+        assert(std::filesystem::exists(write_root / "secondary/cache_v2"));
     }
     release_write = true;
     while (not write_done) std::this_thread::sleep_for(1ms);
@@ -273,7 +283,7 @@ int main(int argc, char** argv) {
     const auto seeded_path = seeded.commit();
     write_file_sync(seeded_path / "binary", "bad");
     assert(ordered.compile("kernel", "contents")->data == "contents");
-    assert(std::filesystem::exists(ordered_root / "third/cache" / ("kernel." + ordered_key)));
+    assert(std::filesystem::exists(ordered_root / "third/cache_v2/kernel" / ordered_key.substr(0, 2) / ordered_key));
     assert(not std::filesystem::exists(ordered_root / "first/tmp"));
 
     // A rename collision is benign only if the winner is complete.
