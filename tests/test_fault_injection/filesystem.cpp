@@ -379,8 +379,8 @@ int main(int argc, char** argv) {
     configure(root);
     TestRuntime runtime(Config(root, "FAULT"));
     const auto key = runtime.cache_key("source", {});
-    const auto primary_path = root / "primary/cache" / ("kernel." + key);
-    const auto secondary_path = root / "secondary/cache" / ("kernel." + key);
+    const auto primary_path = root / "primary/cache_v2/kernel" / key.substr(0, 2) / key;
+    const auto secondary_path = root / "secondary/cache_v2/kernel" / key.substr(0, 2) / key;
 
     if (scenario == "disable_fallback") {
         assert(::setenv("DJ_DISABLE_CACHE_FALLBACK", "1", 1) == 0);
@@ -407,7 +407,7 @@ int main(int argc, char** argv) {
             catch (const std::exception&) { failed = true; }
             assert(failed);
         }
-        assert(not fs::exists(root / "secondary/cache") or fs::is_empty(root / "secondary/cache"));
+        assert(fs::is_empty(secondary_path.parent_path()));
         std::cout << "PASS: disable_fallback runs inline and does not fall back across roots\n";
         return 0;
     }
@@ -486,6 +486,10 @@ int main(int argc, char** argv) {
             assert(run_in_iothread([] { return 42; }) == 42);
         }
         armed = false;
+        if (scenario == "sites_shared" and not selected_site) {
+            for (auto dir = primary_path; dir != root / "primary"; dir = dir.parent_path())
+                assert(fs::status(dir).permissions() == static_cast<fs::perms>(02775));
+        }
         assert(runtime.compile("kernel", "source") == kernel);
         std::cout << "PASS: " << scenario << "; site=" << selected_site
                   << "; result=" << (fallback ? "secondary" : "primary") << "\n";

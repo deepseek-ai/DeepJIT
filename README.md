@@ -306,8 +306,17 @@ Each component is prefixed by its fixed-width byte length before it is added to 
 The compile tag is not part of the digest. A disk entry is stored as:
 
 ```text
-<cache-root>/cache/<tag>.<digest>/
+<cache-root>/cache_v2/<tag>/<digest_prefix>/<digest>/
 ```
+
+> [!note]
+> Previous versions of DeepJIT stores a disk entry at:
+>
+> ```text
+> <cache-root>/cache/<tag>.<digest>/
+> ```
+>
+> These legacy disk entries can still be consumed by DeepJIT, but new disk entries will use the latest cache directory hierarchy.
 
 Cache roots must be trusted. A directory carrying a `.committed` marker is treated as a completed artifact and its CUBIN may be loaded directly.
 
