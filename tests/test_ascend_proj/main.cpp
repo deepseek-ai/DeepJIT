@@ -329,6 +329,7 @@ void test_config() {
     const auto serialized = config.to_json().dump();
     DJ_HOST_ASSERT(serialized.find("\"extra_signature\":\"dependency-version\"") != std::string::npos);
     DJ_HOST_ASSERT(serialized.find("\"include_prefixes\":[\"test_ascend/\"]") != std::string::npos);
+    DJ_HOST_ASSERT(serialized.find("\"extra\":") == std::string::npos);
 
     expect_failure([] { deep_jit::Config({}, "ASCEND_CONFIG"); }, "root must not be empty");
     expect_failure([] { deep_jit::Config("relative", "ASCEND_CONFIG"); }, "root must be absolute");
@@ -404,6 +405,10 @@ void test_json_and_lazy() {
         {"optional", std::optional<int>()},
         {"array", std::vector<int>{1, 2, 3}},
     };
+    DJ_HOST_ASSERT(deep_jit::json().is_null());
+    DJ_HOST_ASSERT(deep_jit::json(nullptr).is_null());
+    DJ_HOST_ASSERT(not deep_jit::json(0).is_null());
+    DJ_HOST_ASSERT(not value.is_null());
     DJ_HOST_ASSERT(value.dump() == R"({"integer":10,"boolean":false,"string":"line\n\"quoted\"","optional":null,"array":[1,2,3]})");
 
     struct Value { int number; };
@@ -553,8 +558,17 @@ void test_artifact_and_metadata(Runtime& runtime) {
     DJ_HOST_ASSERT(metadata.find("\"command\":") != std::string::npos);
     DJ_HOST_ASSERT(metadata.find("\"compiler_info\":") != std::string::npos);
     DJ_HOST_ASSERT(metadata.find("\"compiler_options\":") != std::string::npos);
+    DJ_HOST_ASSERT(metadata.find("\"extra\":") == std::string::npos);
     DJ_HOST_ASSERT(metadata.find("-fcce-simt-lambda") == std::string::npos);
     DJ_HOST_ASSERT(metadata.find("-cce-aicore-dcpreload-args=false") != std::string::npos);
+
+    const auto extra_source = get_increment_source(4);
+    const auto extra_artifact = runtime.compile_without_load(
+        "artifact_metadata_extra", extra_source, {},
+        deep_jit::json::object_t{{"op", "increment"}, {"bias", 4}});
+    check_artifact(extra_artifact, extra_source);
+    const auto extra_metadata = deep_jit::read(extra_artifact / "meta.json");
+    DJ_HOST_ASSERT(extra_metadata.find(R"("extra":{"op":"increment","bias":4})") != std::string::npos);
 }
 
 void test_increment_and_cache(Runtime& runtime) {

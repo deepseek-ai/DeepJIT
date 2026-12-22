@@ -78,7 +78,8 @@ public:
                  std::filesystem::path dir,
                  const Env& env,
                  const Config& config,
-                 const CompilerOptions& options) const {
+                 const CompilerOptions& options,
+                 const json& extra_meta = nullptr) const {
         // Release GIL to let other Python threads run
         [[maybe_unused]] GilScopedRelease gil_release;
 
@@ -154,14 +155,16 @@ public:
         }
 
         // Validate outputs and finish writes in one IO task.
-        const json metadata = json::object_t {
+        json::object_t metadata = {
             {"command", command},
             {"config", config.to_json()},
             {"compiler_info", compiler_info.to_json()},
             {"compiler_options", options.to_json()},
         };
+        if (not extra_meta.is_null())
+            metadata.emplace_back("extra", extra_meta);
         run_in_iothread([dir, cubin_path, dump_ptx = options.dump_ptx.value_or(false),
-                         sass = std::move(sass), data = metadata.dump()] {
+                         sass = std::move(sass), data = json(std::move(metadata)).dump()] {
             DJ_HOST_ASSERT(std::filesystem::is_regular_file(cubin_path) and std::filesystem::file_size(cubin_path) != 0,
                            "NVCC did not produce a valid CUBIN: {}", cubin_path.string());
             if (dump_ptx) {

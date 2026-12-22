@@ -682,7 +682,7 @@ def validate_artifacts(cache_root):
         metadata_by_artifact[artifact] = metadata
         assert set(metadata) == required_metadata_keys, metadata
         assert set(metadata['config']) == {
-            'python_library_root', 'extra_signature', 'include_dirs', 'include_prefixes', 'extra'
+            'python_library_root', 'extra_signature', 'include_dirs', 'include_prefixes'
         }, metadata
         assert set(metadata['compiler_info']) == {'path', 'version'}, metadata
         assert set(metadata['compiler_options']) == required_option_keys, metadata

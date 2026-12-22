@@ -295,7 +295,14 @@ def validate_artifacts(temporary_dir):
         metadata = json.loads(metadata_path.read_text())
         binary = 'kernel.aicpu.so' if metadata['compiler_options']['aicpu'] else 'kernel.o'
         assert (artifact / binary).stat().st_size > 0, artifact
-        assert set(metadata) == {'command', 'config', 'compiler_info', 'compiler_options'}
+        expected_keys = {'command', 'config', 'compiler_info', 'compiler_options'}
+        if artifact.parents[1].name == 'artifact_metadata_extra':
+            expected_keys.add('extra')
+            assert metadata['extra'] == {'op': 'increment', 'bias': 4}
+        assert set(metadata) == expected_keys
+        assert set(metadata['config']) == {
+            'python_library_root', 'extra_signature', 'include_dirs', 'include_prefixes'
+        }
         assert set(metadata['compiler_info']) == {'path', 'version', 'linker_path', 'linker_version'}
         assert set(metadata['compiler_options']) == {
             'aicpu', 'optimize_level', 'arch', 'debug_info', 'dump_asm',
