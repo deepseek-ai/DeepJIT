@@ -42,6 +42,7 @@ _SUBPROCESS_CODE = (
 
 CppKey = Tuple[Optional[str], str, int]  # (cpp_class_or_None, func_name, num_params)
 CppMeta = Tuple[Optional[List[str]], Optional[str]]  # (param_names_or_None_if_ambiguous, doc)
+ScopedName = Tuple[Optional[str], str]
 
 
 def _split_top_level(s: str) -> list[str]:
@@ -115,7 +116,7 @@ def _extract_doc(node, *, climb: bool = True) -> str | None:
 
 def _extract_cpp_ast_metadata(
     csrc_root: Path,
-) -> tuple[dict[CppKey, CppMeta], dict[tuple[str | None, str], tuple[str | None, str]], dict[str, str]]:
+) -> tuple[dict[CppKey, CppMeta], dict[ScopedName, set[ScopedName]], dict[str, str]]:
     """Extract scoped (param_names, doc) metadata via tree-sitter-cpp AST."""
     if not csrc_root.is_dir():
         return {}, {}, {}
@@ -200,7 +201,7 @@ def _extract_cpp_ast_metadata(
     cpp_funcs: dict[CppKey, CppMeta] = {}
     ambiguous: set[CppKey] = set()
     aliases: dict[tuple[str | None, str], str] = {}
-    py_to_cpp: dict[tuple[str | None, str], tuple[str | None, str]] = {}
+    py_to_cpp: dict[ScopedName, set[ScopedName]] = {}
     py_cls_to_cpp: dict[str, str] = {}
 
     def record(key: CppKey, pnames: list[str], doc: str | None) -> None:
@@ -277,7 +278,7 @@ def _extract_cpp_ast_metadata(
                 raw_scope = parts[-2] if len(parts) >= 2 else None
                 cpp_scope = raw_scope if raw_scope in known_classes else (cls_info[1] if cls_info else None)
                 if cpp_name.isidentifier():
-                    py_to_cpp[(py_cls, py_name)] = (cpp_scope, cpp_name)
+                    py_to_cpp.setdefault((py_cls, py_name), set()).add((cpp_scope, cpp_name))
 
     for (scope, alias), target in aliases.items():
         seen = {alias}
@@ -320,7 +321,7 @@ def _remove_path(path: Path) -> None:
 def _postprocess_pyi(
     pyi_path: Path,
     cpp_funcs: dict[CppKey, CppMeta],
-    py_to_cpp: dict[tuple[str | None, str], tuple[str | None, str]],
+    py_to_cpp: dict[ScopedName, set[ScopedName]],
     py_cls_to_cpp: dict[str, str],
 ) -> None:
     raw_text = pyi_path.read_text(encoding='utf-8')
@@ -356,13 +357,17 @@ def _postprocess_pyi(
         argc = sum(1 for p in arg_parts if p not in ('/', '*'))
 
         cpp_cls = py_cls_to_cpp.get(current_class, current_class) if current_class else None
-        meta = None
-        if (current_class, fn_name) in py_to_cpp:
-            t_scope, t_name = py_to_cpp[(current_class, fn_name)]
-            meta = cpp_funcs.get((t_scope, t_name, argc)) or (
+        # Multiple .def calls can bind distinct C++ functions to one Python name.
+        # Only enrich an overload when its arity identifies a single target.
+        matches = []
+        for t_scope, t_name in py_to_cpp.get((current_class, fn_name), ()):
+            candidate = cpp_funcs.get((t_scope, t_name, argc)) or (
                 cpp_funcs.get((None, t_name, argc)) if current_class is None else None
             )
-        if meta is None:
+            if candidate is not None:
+                matches.append(candidate)
+        meta = matches[0] if len(matches) == 1 else None
+        if not matches:
             meta = cpp_funcs.get((cpp_cls, fn_name, argc)) or cpp_funcs.get((current_class, fn_name, argc))
 
         if meta and meta[0] is not None and re.search(r'\barg0\s*:', params_str):
