@@ -87,6 +87,16 @@ public:
                 }
             }
 
+            if (path.empty()) {
+                std::string searched;
+                for (const auto& dir : include_dirs) {
+                    if (!searched.empty())
+                        searched += ", ";
+                    searched += dir.empty() ? "." : dir.string();
+                }
+                DJ_PANIC("missing tracked header: {} (searched: {})", filename, searched.empty() ? "<none>" : searched);
+            }
+
             // Read code and get hash
             std::ifstream input(path);
             DJ_HOST_ASSERT(input.is_open(), "failed to open: {}", path.string());
