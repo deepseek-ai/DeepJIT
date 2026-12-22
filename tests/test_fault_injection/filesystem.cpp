@@ -220,7 +220,7 @@ struct Backend {
     using LaunchOptions = Options;
     struct Info { std::string get_hash() const { return "fault-injection"; } } compiler_info;
     explicit Backend(const Env&) {}
-    void compile(const std::string&, const fs::path& path, const Env&, const Config&, const Options&) const {
+    void compile(const std::string&, const fs::path& path, const Env&, const Config&, const Options&, const json& = nullptr) const {
         ++builds;
         if (armed and primary(path.string()) and root_fault == 3)
             call_external_command("exit 7");

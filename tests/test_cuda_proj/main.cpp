@@ -336,6 +336,7 @@ void test_config() {
     const auto serialized = config.to_json().dump();
     DJ_HOST_ASSERT(serialized.find("\"extra_signature\":\"dependency-version\"") != std::string::npos);
     DJ_HOST_ASSERT(serialized.find("\"include_prefixes\":[\"test_cuda/\"]") != std::string::npos);
+    DJ_HOST_ASSERT(serialized.find("\"extra\":") == std::string::npos);
 
     expect_failure([] { deep_jit::Config({}, "CONFIG_TEST"); }, "Python library root must not be empty");
     expect_failure([] { deep_jit::Config("relative", "CONFIG_TEST"); }, "Python library root must be absolute");
@@ -567,6 +568,11 @@ void test_json() {
         {"optional", std::optional<int>()},
         {"array", std::vector<int>{1, 2, 3}},
     };
+    DJ_HOST_ASSERT(deep_jit::json().is_null());
+    DJ_HOST_ASSERT(deep_jit::json(nullptr).is_null());
+    DJ_HOST_ASSERT(not deep_jit::json(0).is_null());
+    DJ_HOST_ASSERT(not deep_jit::json(false).is_null());
+    DJ_HOST_ASSERT(not value.is_null());
     DJ_HOST_ASSERT(value.dump() == R"({"integer":10,"negative":-7,"minimum":-9223372036854775808,"unsigned":18446744073709551615,"boolean":false,"string":"line\n\"quoted\"","optional":null,"array":[1,2,3]})");
     DJ_HOST_ASSERT(deep_jit::json(std::string("\b\f\n\r\t\\\x01", 7)).dump() == "\"\\b\\f\\n\\r\\t\\\\\\u0001\"");
     DJ_HOST_ASSERT(deep_jit::json(std::string("a\0b", 3)).dump() == "\"a\\u0000b\"");
@@ -1469,6 +1475,54 @@ void test_debug_environment(const fs::path& cache_root) {
     DJ_HOST_ASSERT(launch_value(*runtime, runtime->compile("debug_environment", source, options), 1) == 48);
     unset_env("DEBUG_ENV_JIT_CACHE_DIR");
     unset_env("DEBUG_ENV_JIT_DEBUG");
+}
+
+void test_extra_meta(const fs::path& cache_root) {
+    const auto include_dir = get_test_cuda_project_dir() / "include_original";
+    const auto extra_cache = cache_root / "extra_meta";
+    set_env("EXTRA_META_JIT_CACHE_DIR", extra_cache.string());
+    const auto runtime = make_runtime_with_prefix("EXTRA_META", include_dir);
+
+    // Default extra_meta (nullptr) omits top-level "extra"
+    const auto default_source = get_template_source(51);
+    const auto default_artifact = runtime->compile_without_load("extra_meta_default", default_source);
+    check_artifact(default_artifact, default_source);
+    const auto default_metadata = deep_jit::read(default_artifact / "meta.json");
+    DJ_HOST_ASSERT(default_metadata.find("\"extra\":") == std::string::npos,
+                   "default extra_meta unexpectedly wrote extra key: {}", default_metadata);
+
+    // Per-call extra_meta via compile_without_load
+    const auto first_source = get_template_source(52);
+    const auto first_artifact = runtime->compile_without_load(
+        "extra_meta_custom", first_source, {},
+        deep_jit::json::object_t{{"op", "add"}, {"bias", 52}});
+    check_artifact(first_artifact, first_source);
+    const auto first_metadata = deep_jit::read(first_artifact / "meta.json");
+    DJ_HOST_ASSERT(first_metadata.find(R"("extra":{"op":"add","bias":52})") != std::string::npos,
+                   "extra_meta missing from meta.json: {}", first_metadata);
+
+    // Cache hit does not change cache key or rewrite meta.json
+    const auto hit_artifact = runtime->compile_without_load(
+        "extra_meta_custom", first_source, {},
+        deep_jit::json::object_t{{"op", "changed"}});
+    DJ_HOST_ASSERT(hit_artifact == first_artifact, "extra_meta changed the disk cache key");
+    DJ_HOST_ASSERT(deep_jit::read(hit_artifact / "meta.json") == first_metadata,
+                   "cache hit unexpectedly rewrote meta.json");
+
+    // Different extra_meta via compile() on the same Runtime
+    const auto second_source = get_template_source(53);
+    const auto kernel = runtime->compile(
+        "extra_meta_loaded", second_source, {},
+        deep_jit::json::object_t{{"op", "loaded_add"}, {"bias", 53}});
+    DJ_HOST_ASSERT(launch_value(*runtime, kernel, 1) == 54);
+    const auto second_key = runtime->cache_key(second_source, runtime->default_compiler_options);
+    const auto second_artifact = cache_artifact(extra_cache, "extra_meta_loaded", second_key);
+    const auto second_metadata = deep_jit::read(second_artifact / "meta.json");
+    DJ_HOST_ASSERT(second_metadata.find(R"("extra":{"op":"loaded_add","bias":53})") != std::string::npos,
+                   "compile() extra_meta missing from meta.json: {}", second_metadata);
+
+    check_tmp_is_empty(extra_cache);
+    unset_env("EXTRA_META_JIT_CACHE_DIR");
 }
 
 void test_untracked_dependency_include_flags(const fs::path& cache_root) {
@@ -3368,6 +3422,7 @@ void run_tests(pybind11::module_ module) {
     run_test("lazy runtime", [&] { test_lazy_runtime(cache_root); });
     run_test("consumer default compiler flags", [&] { test_consumer_default_compiler_flags(cache_root); });
     run_test("debug environment", [&] { test_debug_environment(cache_root); });
+    run_test("per-compile extra metadata", [&] { test_extra_meta(cache_root); });
     run_test("untracked dependency include flags", [&] { test_untracked_dependency_include_flags(cache_root); });
     run_test("multiple device runtimes", [&] { return test_multiple_device_runtimes(cache_root); });
     run_test("architecture override", [&] { test_arch_override(cache_root); });

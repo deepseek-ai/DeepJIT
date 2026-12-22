@@ -46,6 +46,10 @@ public:
             array.emplace_back(item);
     }
 
+    [[nodiscard]] bool is_null() const noexcept {
+        return std::holds_alternative<std::nullptr_t>(value);
+    }
+
     [[nodiscard]] std::string dump() const {
         std::string output;
         dump_to(output);

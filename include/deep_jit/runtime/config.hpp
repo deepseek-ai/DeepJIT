@@ -16,20 +16,17 @@ struct Config {
     std::string extra_signature;
     std::vector<std::filesystem::path> include_dirs;
     std::vector<std::string> include_prefixes;
-    json extra_cache_info;
 
     explicit Config(std::filesystem::path python_library_root,
                     std::string env_prefix,
                     std::string extra_signature = {},
                     std::vector<std::filesystem::path> include_dirs = {},
-                    std::vector<std::string> include_prefixes = {},
-                    json extra_cache_info = {})
+                    std::vector<std::string> include_prefixes = {})
         : python_library_root(std::move(python_library_root)),
           env_prefix(std::move(env_prefix)),
           extra_signature(std::move(extra_signature)),
           include_dirs(std::move(include_dirs)),
-          include_prefixes(std::move(include_prefixes)),
-          extra_cache_info(std::move(extra_cache_info)) {
+          include_prefixes(std::move(include_prefixes)) {
         // Check library root
         DJ_HOST_ASSERT(not this->python_library_root.empty(), "Python library root must not be empty");
         DJ_HOST_ASSERT(this->python_library_root.is_absolute(),
@@ -62,7 +59,6 @@ struct Config {
             {"extra_signature", extra_signature},
             {"include_dirs", include_dir_strings},
             {"include_prefixes", include_prefixes},
-            {"extra", extra_cache_info},
         };
     }
 };
