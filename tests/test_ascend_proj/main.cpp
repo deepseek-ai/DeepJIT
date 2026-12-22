@@ -126,13 +126,12 @@ void check_tmp_is_empty(const fs::path& cache_root) {
 
 std::vector<fs::path> get_bootstrap_cache_entries(const fs::path& cache_root) {
     std::vector<fs::path> entries;
-    const auto cache_dir = cache_root / "cache";
+    const auto cache_dir = cache_root / "cache_v2/aicpu_bootstrap";
     if (not fs::is_directory(cache_dir))
         return entries;
-    for (const auto& entry: fs::directory_iterator(cache_dir)) {
-        if (entry.path().filename().string().starts_with("aicpu_bootstrap."))
+    for (const auto& prefix: fs::directory_iterator(cache_dir))
+        for (const auto& entry: fs::directory_iterator(prefix))
             entries.push_back(entry.path());
-    }
     std::ranges::sort(entries);
     return entries;
 }
@@ -330,6 +329,7 @@ void test_config() {
     const auto serialized = config.to_json().dump();
     DJ_HOST_ASSERT(serialized.find("\"extra_signature\":\"dependency-version\"") != std::string::npos);
     DJ_HOST_ASSERT(serialized.find("\"include_prefixes\":[\"test_ascend/\"]") != std::string::npos);
+    DJ_HOST_ASSERT(serialized.find("\"extra\":") == std::string::npos);
 
     expect_failure([] { deep_jit::Config({}, "ASCEND_CONFIG"); }, "root must not be empty");
     expect_failure([] { deep_jit::Config("relative", "ASCEND_CONFIG"); }, "root must be absolute");
@@ -405,6 +405,10 @@ void test_json_and_lazy() {
         {"optional", std::optional<int>()},
         {"array", std::vector<int>{1, 2, 3}},
     };
+    DJ_HOST_ASSERT(deep_jit::json().is_null());
+    DJ_HOST_ASSERT(deep_jit::json(nullptr).is_null());
+    DJ_HOST_ASSERT(not deep_jit::json(0).is_null());
+    DJ_HOST_ASSERT(not value.is_null());
     DJ_HOST_ASSERT(value.dump() == R"({"integer":10,"boolean":false,"string":"line\n\"quoted\"","optional":null,"array":[1,2,3]})");
 
     struct Value { int number; };
@@ -554,8 +558,17 @@ void test_artifact_and_metadata(Runtime& runtime) {
     DJ_HOST_ASSERT(metadata.find("\"command\":") != std::string::npos);
     DJ_HOST_ASSERT(metadata.find("\"compiler_info\":") != std::string::npos);
     DJ_HOST_ASSERT(metadata.find("\"compiler_options\":") != std::string::npos);
+    DJ_HOST_ASSERT(metadata.find("\"extra\":") == std::string::npos);
     DJ_HOST_ASSERT(metadata.find("-fcce-simt-lambda") == std::string::npos);
     DJ_HOST_ASSERT(metadata.find("-cce-aicore-dcpreload-args=false") != std::string::npos);
+
+    const auto extra_source = get_increment_source(4);
+    const auto extra_artifact = runtime.compile_without_load(
+        "artifact_metadata_extra", extra_source, {},
+        deep_jit::json::object_t{{"op", "increment"}, {"bias", 4}});
+    check_artifact(extra_artifact, extra_source);
+    const auto extra_metadata = deep_jit::read(extra_artifact / "meta.json");
+    DJ_HOST_ASSERT(extra_metadata.find(R"("extra":{"op":"increment","bias":4})") != std::string::npos);
 }
 
 void test_increment_and_cache(Runtime& runtime) {
@@ -845,7 +858,7 @@ void test_secondary_cache(const fs::path& cache_root) {
     const auto reader = make_runtime(
         get_test_project_dir() / "include_original", "SECONDARY_READER", "secondary-cache");
     DJ_HOST_ASSERT(reader->compile_without_load("secondary_cache", source) == secondary_artifact);
-    DJ_HOST_ASSERT(not fs::exists(primary / "cache"));
+    DJ_HOST_ASSERT(not fs::exists(primary / "cache_v2"));
     unset_env("SECONDARY_WRITER_JIT_CACHE_DIR");
     unset_env("SECONDARY_READER_JIT_CACHE_DIR");
 }

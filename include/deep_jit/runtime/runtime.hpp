@@ -14,6 +14,7 @@
 #include <deep_jit/utils/env.hpp>
 #include <deep_jit/utils/gil.hpp>
 #include <deep_jit/utils/hash.hpp>
+#include <deep_jit/utils/json.hpp>
 #include <deep_jit/utils/lazy.hpp>
 #include <deep_jit/utils/parser.hpp>
 
@@ -62,23 +63,29 @@ public:
         }
     }
 
-    std::shared_ptr<Kernel> compile(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
+    std::shared_ptr<Kernel> compile(const std::string& name,
+                                    const std::string& source,
+                                    const CompilerOptions& override_options = {},
+                                    const json& extra_meta = nullptr) {
         const auto options = default_compiler_options.override_with(override_options);
         const auto key = cache_key(source, options);
         if (precompiler) {
-            precompiler->enqueue(name + "." + key, [this, name, source, key, options] {
-                compile_impl<false>(name, source, key, options);
+            precompiler->enqueue(name + "." + key, [this, name, source, key, options, extra_meta] {
+                compile_impl<false>(name, source, key, options, extra_meta);
             });
             return nullptr;
         }
         return mem_cache.get_or_create(key, [&] {
-            return compile_impl<true>(name, source, key, options);
+            return compile_impl<true>(name, source, key, options, extra_meta);
         });
     }
 
-    std::filesystem::path compile_without_load(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
+    std::filesystem::path compile_without_load(const std::string& name,
+                                               const std::string& source,
+                                               const CompilerOptions& override_options = {},
+                                               const json& extra_meta = nullptr) {
         const auto options = default_compiler_options.override_with(override_options);
-        return compile_impl<false>(name, source, cache_key(source, options), options);
+        return compile_impl<false>(name, source, cache_key(source, options), options, extra_meta);
     }
 
     // Finish a dry run before teardown; in normal mode there is nothing to wait for.
@@ -89,9 +96,12 @@ public:
         }
     }
 
-    std::filesystem::path compile(const std::string& name, const std::string& source,
-                                  const std::string& key, const CompilerOptions& options) const {
-        return compile_impl<false>(name, source, key, options);
+    std::filesystem::path compile(const std::string& name,
+                                  const std::string& source,
+                                  const std::string& key,
+                                  const CompilerOptions& options,
+                                  const json& extra_meta = nullptr) const {
+        return compile_impl<false>(name, source, key, options, extra_meta);
     }
 
     template <typename... Args>
@@ -114,15 +124,18 @@ private:
     std::unique_ptr<Precompiler> precompiler;
 
     template <bool load>
-    auto compile_impl(const std::string& name, const std::string& source,
-                      const std::string& key, const CompilerOptions& options) const {
+    auto compile_impl(const std::string& name,
+                      const std::string& source,
+                      const std::string& key,
+                      const CompilerOptions& options,
+                      const json& extra_meta) const {
         [[maybe_unused]] GilScopedRelease gil_release;
         size_t first_root = 0;
         for (;;) {
             auto entry = disk_cache.entry(name, key, first_root);
             try {
                 if (not entry.hit) {
-                    backend.compile(source, entry.path, env, config, options);
+                    backend.compile(source, entry.path, env, config, options, extra_meta);
                     entry.commit();
                 }
                 if constexpr (load) {

@@ -25,7 +25,7 @@ DeepJIT handles the JIT infrastructure so that kernel libraries can focus on the
 | Backend | Device toolchain and runtime | Integration requirements |
 | --- | --- | --- |
 | **CUDA** | NVCC compiles CUDA source to CUBIN; the CUDA Driver API loads and launches kernels. | CUDA headers 12.4+, NVCC 12.9+, and PyTorch with CUDA support. |
-| **Ascend** | Bisheng and ld.lld compile and link Ascend kernel source; ACL loads and launches kernels. | CANN with `bin/bisheng`, `bin/ld.lld`, and the Ascend `adv_api` headers; ACL and `torch_npu` headers and runtime. |
+| **Ascend** | Bisheng and ld.lld compile and link Ascend kernel source; ACL loads and launches kernels. | CANN with `bin/bisheng`, `bin/ld.lld`, and the Ascend `adv_api` headers; ACL headers and PyTorch with `torch_npu` runtime (`torch_npu` C++ headers/libraries are only needed on PyTorch < 2.13). |
 
 The host environment must provide Linux, a C++20 compiler and standard library with `std::format` support, and the dependencies for the selected backend. The default GIL support also requires Python and pybind11; consumers that manage the GIL themselves can disable it as described under [Integration](#integration). DeepJIT is intended to be embedded into your extension as a header-only dependency. CUDA consumers should compile with `TORCH_TARGET_VERSION=0x020a000000000000` and `USE_CUDA`; this targets PyTorch's stable ABI with PyTorch 2.10 as the minimum runtime version.
 
@@ -314,12 +314,21 @@ Each component is prefixed by its fixed-width byte length before it is added to 
 The compile tag is not part of the digest. A disk entry is stored as:
 
 ```text
-<cache-root>/cache/<tag>.<digest>/
+<cache-root>/cache_v2/<tag>/<digest_prefix>/<digest>/
 ```
+
+> [!note]
+> Previous versions of DeepJIT stores a disk entry at:
+>
+> ```text
+> <cache-root>/cache/<tag>.<digest>/
+> ```
+>
+> These legacy disk entries can still be consumed by DeepJIT, but new disk entries will use the latest cache directory hierarchy.
 
 Cache roots must be trusted. A directory carrying a `.committed` marker is treated as a completed artifact and its CUBIN may be loaded directly.
 
-An entry contains `kernel.cu`, `kernel.cubin`, `meta.json`, `.committed`, and optional `kernel.ptx` or `kernel.sass` files. `meta.json` records the NVCC command arguments used in the temporary build directory, config fields, compiler information, and effective compiler options, including the selected `post_hook` path. Temporary paths in that command may no longer exist after publication. It does not record the surrounding `cd`, stderr redirection, post-hook command, or dump commands.
+An entry contains `kernel.cu`, `kernel.cubin`, `meta.json`, `.committed`, and optional `kernel.ptx` or `kernel.sass` files. `meta.json` records the NVCC command arguments used in the temporary build directory, config fields, compiler information, and effective compiler options, including the selected `post_hook` path. When a non-null `extra_meta` (`deep_jit::json`) argument is passed to `compile()` or `compile_without_load()`, it is also recorded under the top-level `"extra"` key (and omitted when `nullptr`); `extra_meta` does not affect the cache digest. Temporary paths in that command may no longer exist after publication. It does not record the surrounding `cd`, stderr redirection, post-hook command, or dump commands.
 
 `dump_ptx` and `dump_sass` control extra artifacts but do not affect the cache digest. They only run when compilation actually occurs; a pre-existing cache hit is not rebuilt to add missing dumps.
 
@@ -406,7 +415,7 @@ If both CUDA root variables are unset or empty and `which nvcc` fails, DeepJIT t
 
 ## Ascend
 
-The Ascend backend requires ACL and torch_npu headers plus a CANN toolkit containing `bin/bisheng` and `bin/ld.lld`. It compiles `kernel.asc` to `kernel.rel.o`, links `kernel.o`, parses the unique `.ascend.meta.*` kernel name, and loads it through ACL.
+The Ascend backend requires ACL headers, PyTorch with `torch_npu` runtime (`torch_npu` C++ headers on PyTorch < 2.13), and a CANN toolkit containing `bin/bisheng` and `bin/ld.lld`. It compiles `kernel.asc` to `kernel.rel.o`, links `kernel.o`, parses the unique `.ascend.meta.*` kernel name, and loads it through ACL.
 
 ```cpp
 inline auto jit = deep_jit::create_lazy_jit<deep_jit::Ascend>(

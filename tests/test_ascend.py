@@ -212,7 +212,7 @@ def validate_direct_cache_publication(module_path, temporary_dir):
         assert len(lines) == 1, output
         winners.append(lines[0].removeprefix('WINNER='))
     assert len(set(winners)) == 1
-    final_path = cache_root / 'cache/atomic_publication.digest'
+    final_path = cache_root / 'cache_v2/atomic_publication/di/digest'
     assert (final_path / '.committed').is_file()
     assert (final_path / 'owner_a').read_text() == winners[0]
     assert (final_path / 'owner_b').read_text() == winners[0]
@@ -295,7 +295,14 @@ def validate_artifacts(temporary_dir):
         metadata = json.loads(metadata_path.read_text())
         binary = 'kernel.aicpu.so' if metadata['compiler_options']['aicpu'] else 'kernel.o'
         assert (artifact / binary).stat().st_size > 0, artifact
-        assert set(metadata) == {'command', 'config', 'compiler_info', 'compiler_options'}
+        expected_keys = {'command', 'config', 'compiler_info', 'compiler_options'}
+        if artifact.parents[1].name == 'artifact_metadata_extra':
+            expected_keys.add('extra')
+            assert metadata['extra'] == {'op': 'increment', 'bias': 4}
+        assert set(metadata) == expected_keys
+        assert set(metadata['config']) == {
+            'python_library_root', 'extra_signature', 'include_dirs', 'include_prefixes'
+        }
         assert set(metadata['compiler_info']) == {'path', 'version', 'linker_path', 'linker_version'}
         assert set(metadata['compiler_options']) == {
             'aicpu', 'optimize_level', 'arch', 'debug_info', 'dump_asm',
@@ -316,18 +323,22 @@ def run_worker():
     clear_external_jit_environment()
     ascend_home = get_ascend_home()
     torch_npu_dir = Path(torch_npu.__file__).resolve().parent
+    torch_major_minor = tuple(int(part) for part in torch.__version__.split('+')[0].split('.')[:2] if part.isdigit())
+    has_stable_stream = torch_major_minor >= (2, 13)
     include_paths = [
         ROOT / 'include',
         Path(sysconfig.get_paths()['include']),
         ascend_home / 'include',
         ascend_home / 'aarch64-linux/include',
-        torch_npu_dir / 'include',
-        torch_npu_dir / 'include/third_party/acl/inc',
+        *(() if has_stable_stream else (
+            torch_npu_dir / 'include',
+            torch_npu_dir / 'include/third_party/acl/inc',
+        )),
         *map(Path, torch_include_paths()),
     ]
     library_paths = [
         ascend_home / 'lib64',
-        torch_npu_dir / 'lib',
+        *(() if has_stable_stream else (torch_npu_dir / 'lib',)),
         *map(Path, torch_library_paths()),
     ]
 
@@ -355,9 +366,10 @@ def run_worker():
         for library_path in library_paths:
             extra_ldflags.append(f'-L{library_path}')
         extra_ldflags.extend([
-            '-ldl', '-lascendcl', '-ltorch_npu',
+            '-ldl', '-lascendcl',
+            *(() if has_stable_stream else ('-ltorch_npu',)),
             f'-Wl,-rpath,{ascend_home / "lib64"}',
-            f'-Wl,-rpath,{torch_npu_dir / "lib"}',
+            *(() if has_stable_stream else (f'-Wl,-rpath,{torch_npu_dir / "lib"}',)),
         ])
         module = load(
             name='deep_jit_ascend_test',

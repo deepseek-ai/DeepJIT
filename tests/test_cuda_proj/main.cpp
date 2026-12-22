@@ -336,6 +336,7 @@ void test_config() {
     const auto serialized = config.to_json().dump();
     DJ_HOST_ASSERT(serialized.find("\"extra_signature\":\"dependency-version\"") != std::string::npos);
     DJ_HOST_ASSERT(serialized.find("\"include_prefixes\":[\"test_cuda/\"]") != std::string::npos);
+    DJ_HOST_ASSERT(serialized.find("\"extra\":") == std::string::npos);
 
     expect_failure([] { deep_jit::Config({}, "CONFIG_TEST"); }, "Python library root must not be empty");
     expect_failure([] { deep_jit::Config("relative", "CONFIG_TEST"); }, "Python library root must be absolute");
@@ -419,6 +420,10 @@ void test_command_and_uuid() {
     }
 }
 
+fs::path cache_artifact(const fs::path& root, const std::string& tag, const std::string& digest) {
+    return root / "cache_v2" / tag / digest.substr(0, 2) / digest;
+}
+
 void test_disk_cache(const fs::path& cache_root) {
     const auto root = cache_root / "disk_cache";
     const auto primary = root / "primary";
@@ -441,6 +446,7 @@ void test_disk_cache(const fs::path& cache_root) {
         DJ_HOST_ASSERT(not entry.hit);
         deep_jit::write_file_sync(entry.path / "payload", "complete");
         committed_path = entry.commit();
+        DJ_HOST_ASSERT(committed_path == primary / "cache_v2/committed/di/digest");
         DJ_HOST_ASSERT(entry.commit() == committed_path, "cache commit must be idempotent");
     }
     DJ_HOST_ASSERT(fs::is_regular_file(committed_path / deep_jit::kCommitFileName));
@@ -562,6 +568,11 @@ void test_json() {
         {"optional", std::optional<int>()},
         {"array", std::vector<int>{1, 2, 3}},
     };
+    DJ_HOST_ASSERT(deep_jit::json().is_null());
+    DJ_HOST_ASSERT(deep_jit::json(nullptr).is_null());
+    DJ_HOST_ASSERT(not deep_jit::json(0).is_null());
+    DJ_HOST_ASSERT(not deep_jit::json(false).is_null());
+    DJ_HOST_ASSERT(not value.is_null());
     DJ_HOST_ASSERT(value.dump() == R"({"integer":10,"negative":-7,"minimum":-9223372036854775808,"unsigned":18446744073709551615,"boolean":false,"string":"line\n\"quoted\"","optional":null,"array":[1,2,3]})");
     DJ_HOST_ASSERT(deep_jit::json(std::string("\b\f\n\r\t\\\x01", 7)).dump() == "\"\\b\\f\\n\\r\\t\\\\\\u0001\"");
     DJ_HOST_ASSERT(deep_jit::json(std::string("a\0b", 3)).dump() == "\"a\\u0000b\"");
@@ -1464,6 +1475,54 @@ void test_debug_environment(const fs::path& cache_root) {
     DJ_HOST_ASSERT(launch_value(*runtime, runtime->compile("debug_environment", source, options), 1) == 48);
     unset_env("DEBUG_ENV_JIT_CACHE_DIR");
     unset_env("DEBUG_ENV_JIT_DEBUG");
+}
+
+void test_extra_meta(const fs::path& cache_root) {
+    const auto include_dir = get_test_cuda_project_dir() / "include_original";
+    const auto extra_cache = cache_root / "extra_meta";
+    set_env("EXTRA_META_JIT_CACHE_DIR", extra_cache.string());
+    const auto runtime = make_runtime_with_prefix("EXTRA_META", include_dir);
+
+    // Default extra_meta (nullptr) omits top-level "extra"
+    const auto default_source = get_template_source(51);
+    const auto default_artifact = runtime->compile_without_load("extra_meta_default", default_source);
+    check_artifact(default_artifact, default_source);
+    const auto default_metadata = deep_jit::read(default_artifact / "meta.json");
+    DJ_HOST_ASSERT(default_metadata.find("\"extra\":") == std::string::npos,
+                   "default extra_meta unexpectedly wrote extra key: {}", default_metadata);
+
+    // Per-call extra_meta via compile_without_load
+    const auto first_source = get_template_source(52);
+    const auto first_artifact = runtime->compile_without_load(
+        "extra_meta_custom", first_source, {},
+        deep_jit::json::object_t{{"op", "add"}, {"bias", 52}});
+    check_artifact(first_artifact, first_source);
+    const auto first_metadata = deep_jit::read(first_artifact / "meta.json");
+    DJ_HOST_ASSERT(first_metadata.find(R"("extra":{"op":"add","bias":52})") != std::string::npos,
+                   "extra_meta missing from meta.json: {}", first_metadata);
+
+    // Cache hit does not change cache key or rewrite meta.json
+    const auto hit_artifact = runtime->compile_without_load(
+        "extra_meta_custom", first_source, {},
+        deep_jit::json::object_t{{"op", "changed"}});
+    DJ_HOST_ASSERT(hit_artifact == first_artifact, "extra_meta changed the disk cache key");
+    DJ_HOST_ASSERT(deep_jit::read(hit_artifact / "meta.json") == first_metadata,
+                   "cache hit unexpectedly rewrote meta.json");
+
+    // Different extra_meta via compile() on the same Runtime
+    const auto second_source = get_template_source(53);
+    const auto kernel = runtime->compile(
+        "extra_meta_loaded", second_source, {},
+        deep_jit::json::object_t{{"op", "loaded_add"}, {"bias", 53}});
+    DJ_HOST_ASSERT(launch_value(*runtime, kernel, 1) == 54);
+    const auto second_key = runtime->cache_key(second_source, runtime->default_compiler_options);
+    const auto second_artifact = cache_artifact(extra_cache, "extra_meta_loaded", second_key);
+    const auto second_metadata = deep_jit::read(second_artifact / "meta.json");
+    DJ_HOST_ASSERT(second_metadata.find(R"("extra":{"op":"loaded_add","bias":53})") != std::string::npos,
+                   "compile() extra_meta missing from meta.json: {}", second_metadata);
+
+    check_tmp_is_empty(extra_cache);
+    unset_env("EXTRA_META_JIT_CACHE_DIR");
 }
 
 void test_untracked_dependency_include_flags(const fs::path& cache_root) {
@@ -2554,7 +2613,7 @@ void test_secondary_disk_cache(const fs::path& cache_root) {
     DJ_HOST_ASSERT(artifact == expected_artifact, "runtime did not reuse the secondary cache entry");
     DJ_HOST_ASSERT(launch_value(*runtime, runtime->compile("template_add", source), 4) == 5,
                    "kernel loaded from the secondary cache root did not launch");
-    DJ_HOST_ASSERT(not fs::exists(primary_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(primary_cache / "cache_v2"),
                    "secondary cache hit unexpectedly wrote to the primary cache root");
     unset_env("SECONDARY_LOOKUP_JIT_CACHE_DIR");
 }
@@ -2824,8 +2883,8 @@ void test_post_hook(Runtime& runtime, const fs::path& cache_root) {
     DJ_HOST_ASSERT(failing_options.get_post_hook_hash(runtime.config) != hook_hash,
                    "different post hooks must have different hashes");
     const auto effective_failing_options = runtime.default_compiler_options.override_with(failing_options);
-    const auto failing_artifact = runtime.disk_cache.paths.front() / "cache" /
-        std::format("failing_post_hook.{}", runtime.cache_key(source, effective_failing_options));
+    const auto failing_artifact = cache_artifact(
+        runtime.disk_cache.paths.front(), "failing_post_hook", runtime.cache_key(source, effective_failing_options));
 
     const auto hook_root_a = cache_root / "hook_root_a";
     const auto hook_root_b = cache_root / "hook_root_b";
@@ -3020,8 +3079,8 @@ void test_ptxas_checks(const fs::path& cache_root) {
     set_env("DEEP_JIT_TEST_PTXAS_OUTPUT", "ptxas warning : Register is SPILLED   TO LOCAL MEMORY in function 'kernel'");
     check_artifact(ptxas_runtime->compile_without_load("a_spill_is_not_local_memory_usage", source, local_memory_check), source);
     const auto spill_options = ptxas_runtime->default_compiler_options.override_with(spill_check);
-    const auto spill_artifact = ptxas_cache / "cache" /
-        std::format("register_spill.{}", ptxas_runtime->cache_key(source, spill_options));
+    const auto spill_artifact = cache_artifact(
+        ptxas_cache, "register_spill", ptxas_runtime->cache_key(source, spill_options));
     expect_failure(
         [&] { ptxas_runtime->compile_without_load("register_spill", source, spill_check); },
         "register spills");
@@ -3030,8 +3089,8 @@ void test_ptxas_checks(const fs::path& cache_root) {
 
     set_env("DEEP_JIT_TEST_PTXAS_OUTPUT", "PTXAS WARNING : LOCAL   MEMORY USED for function 'kernel'");
     const auto local_options = ptxas_runtime->default_compiler_options.override_with(local_memory_check);
-    const auto local_artifact = ptxas_cache / "cache" /
-        std::format("local_memory.{}", ptxas_runtime->cache_key(source, local_options));
+    const auto local_artifact = cache_artifact(
+        ptxas_cache, "local_memory", ptxas_runtime->cache_key(source, local_options));
     expect_failure(
         [&] { ptxas_runtime->compile_without_load("local_memory", source, local_memory_check); },
         "local memory usage");
@@ -3044,8 +3103,8 @@ void test_ptxas_checks(const fs::path& cache_root) {
 
 void test_compiler_failure_cleanup(Runtime& runtime, const fs::path& cache_root) {
     const std::string source = "extern \"C\" __global__ void invalid_cuda_source( {\n";
-    const auto artifact = runtime.disk_cache.paths.front() / "cache" /
-        std::format("invalid_cuda_source.{}", runtime.cache_key(source, runtime.default_compiler_options));
+    const auto artifact = cache_artifact(
+        runtime.disk_cache.paths.front(), "invalid_cuda_source", runtime.cache_key(source, runtime.default_compiler_options));
     expect_failure(
         [&] { runtime.compile_without_load("invalid_cuda_source", source); },
         "command failed with exit code");
@@ -3083,7 +3142,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
     expect_failure(
         [&] { failing_after_cubin_runtime->compile_without_load("failed_after_cubin", source); },
         "command failed with exit code 37");
-    DJ_HOST_ASSERT(not fs::exists(failing_after_cubin_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(failing_after_cubin_cache / "cache_v2"),
                    "failed compiler output published a cache artifact");
     check_tmp_is_empty(failing_after_cubin_cache);
     write_executable(
@@ -3111,7 +3170,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
     expect_failure(
         [&] { no_cubin_runtime->compile_without_load("missing_cubin_output", source); },
         "NVCC did not produce a valid CUBIN");
-    DJ_HOST_ASSERT(not fs::exists(no_cubin_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(no_cubin_cache / "cache_v2"),
                    "missing CUBIN output published a cache artifact");
     check_tmp_is_empty(no_cubin_cache);
     write_executable(
@@ -3129,7 +3188,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
     expect_failure(
         [&] { no_cubin_runtime->compile_without_load("missing_cubin_output", source); },
         "NVCC did not produce a valid CUBIN");
-    DJ_HOST_ASSERT(not fs::exists(no_cubin_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(no_cubin_cache / "cache_v2"),
                    "empty CUBIN output published a cache artifact");
     check_tmp_is_empty(no_cubin_cache);
     write_executable(
@@ -3168,7 +3227,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
                 "missing_ptx_output", source, CompilerOptions {.dump_ptx = true});
         },
         "NVCC did not produce a valid PTX");
-    DJ_HOST_ASSERT(not fs::exists(no_ptx_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(no_ptx_cache / "cache_v2"),
                    "missing PTX output published a cache artifact");
     check_tmp_is_empty(no_ptx_cache);
     write_executable(
@@ -3199,7 +3258,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
                 "missing_ptx_output", source, CompilerOptions {.dump_ptx = true});
         },
         "NVCC did not produce a valid PTX");
-    DJ_HOST_ASSERT(not fs::exists(no_ptx_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(no_ptx_cache / "cache_v2"),
                    "empty PTX output published a cache artifact");
     check_tmp_is_empty(no_ptx_cache);
     write_executable(
@@ -3230,8 +3289,8 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
     const CompilerOptions metadata_options {.post_hook = "hooks/metadata_conflict.py"};
     const auto effective_metadata_options =
         metadata_runtime->default_compiler_options.override_with(metadata_options);
-    const auto metadata_artifact = metadata_cache / "cache" /
-        std::format("metadata_failure.{}", metadata_runtime->cache_key(source, effective_metadata_options));
+    const auto metadata_artifact = cache_artifact(
+        metadata_cache, "metadata_failure", metadata_runtime->cache_key(source, effective_metadata_options));
     expect_failure(
         [&] { metadata_runtime->compile_without_load("metadata_failure", source, metadata_options); },
         "failed to open for writing");
@@ -3261,7 +3320,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
                 "empty_sass_output", source, CompilerOptions {.dump_sass = true});
         },
         "cuobjdump did not produce valid SASS");
-    DJ_HOST_ASSERT(not fs::exists(empty_sass_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(empty_sass_cache / "cache_v2"),
                    "empty SASS output published a cache artifact");
     check_tmp_is_empty(empty_sass_cache);
     write_executable(
@@ -3283,7 +3342,7 @@ void test_backend_output_validation(Runtime& runtime, const fs::path& cache_root
                 "missing_cuobjdump", source, CompilerOptions {.dump_sass = true});
         },
         "toolkit.cuobjdump.has_value()");
-    DJ_HOST_ASSERT(not fs::exists(missing_cuobjdump_cache / "cache"),
+    DJ_HOST_ASSERT(not fs::exists(missing_cuobjdump_cache / "cache_v2"),
                    "missing cuobjdump published a cache artifact");
     check_tmp_is_empty(missing_cuobjdump_cache);
     missing_cuobjdump_runtime->backend.toolkit.cuobjdump = runtime.backend.toolkit.cuobjdump;
@@ -3363,6 +3422,7 @@ void run_tests(pybind11::module_ module) {
     run_test("lazy runtime", [&] { test_lazy_runtime(cache_root); });
     run_test("consumer default compiler flags", [&] { test_consumer_default_compiler_flags(cache_root); });
     run_test("debug environment", [&] { test_debug_environment(cache_root); });
+    run_test("per-compile extra metadata", [&] { test_extra_meta(cache_root); });
     run_test("untracked dependency include flags", [&] { test_untracked_dependency_include_flags(cache_root); });
     run_test("multiple device runtimes", [&] { return test_multiple_device_runtimes(cache_root); });
     run_test("architecture override", [&] { test_arch_override(cache_root); });

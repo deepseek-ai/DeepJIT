@@ -52,7 +52,12 @@ public:
             run_in_iothread([source = path, target = commit_path, shared = shared] {
                 write_file_sync(source / kCommitFileName, "", shared);
                 fsync_dir(source, shared);
-                make_dirs(target.parent_path(), shared);
+                // make_dirs applies shared permissions only to the final component.
+                const auto prefix_dir = target.parent_path();
+                const auto tag_dir = prefix_dir.parent_path();
+                make_dirs(tag_dir.parent_path(), shared);
+                make_dirs(tag_dir, shared);
+                make_dirs(prefix_dir, shared);
                 std::error_code error;
                 std::filesystem::rename(source, target, error);
                 if (error) {
@@ -82,8 +87,8 @@ public:
 };
 
 // Directory-granularity cache on a possibly distributed filesystem.
-// Entries live at `<root>/cache/<tag>.<digest>/` and are published with a
-// ".committed" marker; builds go through `<root>/tmp/<uuid>`.
+// Publish to <root>/cache_v2/<tag>/<first two digest characters>/<digest>
+// via <root>/tmp/<uuid>. Legacy <root>/cache/<tag>.<digest> entries remain readable.
 struct DiskCache {
     const std::vector<std::filesystem::path> paths = {};
 
@@ -135,21 +140,28 @@ public:
         DJ_HOST_ASSERT(not tag.empty() and std::ranges::all_of(tag, is_valid_char),
                        "cache tag must contain only letters, digits, or underscores: {}", tag);
 
+        DJ_HOST_ASSERT(not digest.empty() and std::ranges::all_of(digest, is_valid_char),
+                       "cache digest must contain only letters, digits, or underscores: {}", digest);
+
+        const auto relative_path = std::filesystem::path("cache_v2") / tag / digest.substr(0, 2) / digest;
+        const auto legacy_path = std::filesystem::path("cache") / std::format("{}.{}", tag, digest);
+
         // Lookup failures must not be retried as writes in this attempt.
         std::vector<size_t> failed;
-        const auto entry_name = std::format("{}.{}", tag, digest);
         for (size_t i = first_root; i < paths.size(); ++i) {
             if (num_timeouts[i] >= 3) continue;
-            const auto path = paths[i] / "cache" / entry_name;
             try {
-                const bool hit = run_in_iothread([path] {
-                    const auto marker = path / kCommitFileName;
-                    if (not std::filesystem::exists(marker)) return false;
-                    try_update_mtime(marker);
-                    return true;
+                const auto hit = run_in_iothread([path = paths[i] / relative_path, legacy = paths[i] / legacy_path] {
+                    for (const auto* candidate : {&path, &legacy}) {
+                        const auto marker = *candidate / kCommitFileName;
+                        if (not std::filesystem::exists(marker)) continue;
+                        try_update_mtime(marker);
+                        return *candidate;
+                    }
+                    return std::filesystem::path{};
                 });
-                if (hit)
-                    return DiskCacheEntry{true, path, {}, false, i};
+                if (not hit.empty())
+                    return DiskCacheEntry{true, hit, {}, false, i};
             } catch (const std::exception& error) {
                 if (detail::disable_cache_fallback())
                     throw;
@@ -174,7 +186,7 @@ public:
                     make_dirs(temporary_path, shared);
                     return shared;
                 });
-                return DiskCacheEntry{false, temporary_path, paths[i] / "cache" / entry_name, shared, i};
+                return DiskCacheEntry{false, temporary_path, paths[i] / relative_path, shared, i};
             } catch (const std::exception& error) {
                 if (detail::disable_cache_fallback())
                     throw;

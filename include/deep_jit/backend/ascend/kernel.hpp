@@ -18,7 +18,12 @@
 #include <utility>
 #include <vector>
 
+#include <torch/csrc/stable/version.h>
+#if defined(TORCH_VERSION_2_13_0) && TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+#include <torch/csrc/stable/accelerator.h>
+#else
 #include <torch_npu/csrc/core/npu/NPUStream.h>
+#endif
 
 #include <deep_jit/backend/ascend/aicpu/bootstrap.hpp>
 #include <deep_jit/backend/ascend/driver.hpp>
@@ -199,9 +204,9 @@ public:
         kernel->aicpu = is_aicpu;
         if (is_aicpu) {
             DJ_HOST_ASSERT(bootstrap != nullptr, "AICPU kernels require an Ascend backend bootstrap");
-            kernel->aicpu_module = bootstrap->load(binary_path, kernel_names.front() + "_interface");
-            kernel->kernel_handle = bootstrap->get_loader_handle();
             kernel->aicpu_bootstrap = std::move(bootstrap);
+            kernel->aicpu_module = kernel->aicpu_bootstrap->load(binary_path, kernel_names.front() + "_interface");
+            kernel->kernel_handle = kernel->aicpu_bootstrap->get_kernel_handle(kernel_names.front());
         } else {
             DJ_ACL_CHECK(driver::lazy_aclrtBinaryLoadFromData(
                 data.data(), data.size(), nullptr, &kernel->binary_handle));
@@ -271,9 +276,17 @@ public:
             config_ptr = &config;
         }
 
+#if defined(TORCH_VERSION_2_13_0) && TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+        const aclrtStream stream = launch_options.stream
+            ? *launch_options.stream
+            : static_cast<aclrtStream>(
+                  torch::stable::accelerator::getCurrentStream(
+                      torch::stable::accelerator::getCurrentDeviceIndex()).nativeHandle());
+#else
         const aclrtStream stream = launch_options.stream
             ? *launch_options.stream
             : c10_npu::getCurrentNPUStream();
+#endif
         if (aicpu) {
             const aicpu::RequestHeader header{.operation = aicpu::Operation::Invoke, .module = aicpu_module};
             alignas(aicpu::RequestHeader) std::array<uint8_t, sizeof(header) + parameter_size> packet{};
@@ -296,7 +309,7 @@ public:
         try {
             // Release the GIL while synchronizing the device and unloading the kernel.
             [[maybe_unused]] GilScopedRelease gil_release;
-            if (aicpu_module != 0)
+            if (aicpu_bootstrap != nullptr and aicpu_module != 0)
                 aicpu_bootstrap->unload(aicpu_module);
             else if (binary_handle != nullptr)
                 DJ_ACL_CHECK(driver::lazy_aclrtBinaryUnLoad(binary_handle));

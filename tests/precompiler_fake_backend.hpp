@@ -51,8 +51,11 @@ struct Backend {
     explicit Backend(const deep_jit::Env&) {}
 
     void compile(const std::string& source, const std::filesystem::path& path,
-                 const deep_jit::Env&, const deep_jit::Config&, const CompilerOptions&) const {
+                 const deep_jit::Env&, const deep_jit::Config&, const CompilerOptions&,
+                 const deep_jit::json& extra_meta) const {
         ++compile_calls;
+        if (source == "success" && extra_meta.dump() != "42")
+            throw std::runtime_error("missing compile metadata");
         if (source == "fail")
             throw std::runtime_error("injected compiler failure");
         if (source == "block") {

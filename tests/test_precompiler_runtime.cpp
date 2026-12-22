@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
 
     {
         precompiler_test::Runtime runtime(deep_jit::Config(root, "TEST"));
-        assert(runtime.compile("first", "success") == nullptr);
+        assert(runtime.compile("first", "success", {}, 42) == nullptr);
         assert(runtime.compile("failed", "fail") == nullptr);
         for (int i = 0; i < 2; ++i) {
             try {
