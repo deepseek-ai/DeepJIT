@@ -52,6 +52,7 @@ public:
         std::filesystem::path bisheng;
         std::filesystem::path ld_lld;
         std::filesystem::path asc_devkit_include;
+        std::filesystem::path root;
     };
 
     Toolkit toolkit;
@@ -176,7 +177,7 @@ public:
         // Initialize bootstrap at the first AICPU kernel load
         if (aicpu_bootstrap == nullptr and is_aicpu)
             aicpu_bootstrap = std::make_shared<ascend::AicpuBootstrap>(
-                toolkit.bisheng.parent_path().parent_path(), disk_cache);
+                toolkit.root, disk_cache);
         return Kernel::load(dir, env, aicpu_bootstrap);
     }
 
@@ -194,18 +195,30 @@ public:
                        "Ascend toolkit home was not found");
         home_path = std::filesystem::absolute(home_path).lexically_normal();
 
-        const auto bisheng = home_path / "bin/bisheng";
-        const auto ld_lld = home_path / "bin/ld.lld";
-        DJ_HOST_ASSERT(is_executable(bisheng), "Bisheng compiler is not executable: {}", bisheng.string());
-        DJ_HOST_ASSERT(is_executable(ld_lld), "Ascend linker is not executable: {}", ld_lld.string());
+        const auto find_tool = [&](const char* name) -> std::filesystem::path {
+            for (const auto* dir : {"bin", "compiler/ccec_compiler/bin", "tools/ccec_compiler/bin", "tools/bisheng_compiler/bin"}) {
+                const auto executable = home_path / dir / name;
+                if (is_executable(executable))
+                    return executable;
+            }
+            DJ_PANIC("Ascend toolkit {} has no executable {}", home_path.string(), name);
+        };
 
-        const auto asc_devkit_include = home_path / "aarch64-linux/asc/include/adv_api";
+#if defined(__x86_64__) || defined(_M_X64)
+        constexpr const char* host_triplet = "x86_64-linux";
+#elif defined(__aarch64__)
+        constexpr const char* host_triplet = "aarch64-linux";
+#else
+#error "Unsupported Ascend host architecture"
+#endif
+        const auto asc_devkit_include = home_path / host_triplet / "asc/include/adv_api";
         DJ_HOST_ASSERT(std::filesystem::is_directory(asc_devkit_include),
                        "Ascend adv_api include directory was not found: {}", asc_devkit_include.string());
         return {
-            .bisheng = bisheng,
-            .ld_lld = ld_lld,
+            .bisheng = find_tool("bisheng"),
+            .ld_lld = find_tool("ld.lld"),
             .asc_devkit_include = asc_devkit_include,
+            .root = home_path,
         };
     }
 };
