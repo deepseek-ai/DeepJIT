@@ -1,6 +1,20 @@
 #pragma once
 
+#ifndef DJ_HAS_DWFL
+#ifdef __has_include
+#if __has_include(<elfutils/libdwfl.h>)
+#define DJ_HAS_DWFL 1
+#else
+#define DJ_HAS_DWFL 0
+#endif
+#else
+#define DJ_HAS_DWFL 0
+#endif
+#endif
+
+#if DJ_HAS_DWFL
 #include <elfutils/libdwfl.h>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -25,6 +39,7 @@ struct DwflApi {
         std::string file_line = "??:0";
     };
 
+#if DJ_HAS_DWFL
     void* handle = nullptr;
     decltype(&::dwfl_begin) dwfl_begin = nullptr;
     decltype(&::dwfl_linux_proc_report) dwfl_linux_proc_report = nullptr;
@@ -95,6 +110,13 @@ struct DwflApi {
         }
         return result;
     }
+#else
+    void refresh() const noexcept {}
+
+    FrameInfo find(std::uintptr_t) const {
+        return {};
+    }
+#endif
 };
 
 inline bool is_python_frame(const Dl_info& info) {
