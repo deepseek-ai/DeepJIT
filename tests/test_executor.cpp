@@ -1,7 +1,12 @@
 #include <deep_jit/utils/executor.hpp>
 
 #include <cassert>
+#include <cerrno>
+#include <cstdlib>
 #include <iostream>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -146,6 +151,70 @@ void test_run_in_iothread() {
     assert(deep_jit::run_in_iothread([] { return 7; }) == 7);
 }
 
+void wait_clean_child(const pid_t child, const std::chrono::milliseconds timeout = 3s) {
+    assert(child > 0);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    int status = 0;
+    while (true) {
+        const pid_t reaped = ::waitpid(child, &status, WNOHANG);
+        if (reaped == child)
+            break;
+        assert(reaped == 0 or (reaped < 0 and errno == EINTR));
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ::kill(child, SIGKILL);
+            while (::waitpid(child, &status, 0) < 0 and errno == EINTR) {}
+            assert(false && "forked child hung");
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    assert(WIFEXITED(status) and WEXITSTATUS(status) == 0);
+}
+
+void test_fork_safety() {
+    auto local = std::make_unique<ThreadExecutor>();
+    const auto parent_local_worker = local->run([] { return std::this_thread::get_id(); });
+    const auto parent_io_worker = deep_jit::run_in_iothread([] { return std::this_thread::get_id(); });
+    assert(parent_local_worker != std::this_thread::get_id());
+    assert(parent_io_worker != std::this_thread::get_id());
+    std::cout.flush();
+    std::cerr.flush();
+
+    // Child 1: exits without touching DeepJIT; local and global destructors must not detach dead parent threads.
+    const pid_t exit_child = ::fork();
+    if (exit_child == 0) {
+        local.reset();
+        std::exit(0);
+    }
+    wait_clean_child(exit_child);
+
+    // Child 2: continues using both local ThreadExecutor (including 0ms timeout) and global io_executor,
+    // and forks a grandchild that also uses io_executor.
+    const pid_t work_child = ::fork();
+    if (work_child == 0) {
+        const auto child_local_worker = local->run([] { return std::this_thread::get_id(); }, 0ms);
+        assert(child_local_worker != std::this_thread::get_id());
+        assert(local->run([] { return 77; }, 500ms) == 77);
+        const auto child_io_worker = deep_jit::run_in_iothread([] { return std::this_thread::get_id(); });
+        assert(child_io_worker != std::this_thread::get_id());
+        assert(deep_jit::run_in_iothread([] { return 99; }) == 99);
+
+        const pid_t grandchild = ::fork();
+        if (grandchild == 0) {
+            assert(deep_jit::run_in_iothread([] { return 123; }) == 123);
+            local.reset();
+            std::exit(0);
+        }
+        wait_clean_child(grandchild, 2s);
+        local.reset();
+        std::exit(0);
+    }
+    wait_clean_child(work_child, 5s);
+
+    // Parent workers remain intact and reusable after children exit.
+    assert(local->run([] { return std::this_thread::get_id(); }) == parent_local_worker);
+    assert(deep_jit::run_in_iothread([] { return std::this_thread::get_id(); }) == parent_io_worker);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         if (std::string_view(argv[1]) == "disable-fallback") {
@@ -162,6 +231,7 @@ int main(int argc, char** argv) {
         expect_timeout([&] { executor.run([gate] { gate.wait(); }, 20ms); });
         return 0;
     }
+    test_fork_safety();
     test_results_and_errors();
     test_independent_timeouts();
     test_capture_destruction();
