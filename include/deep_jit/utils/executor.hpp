@@ -13,7 +13,22 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
+
+#if defined(__has_include)
+#if __has_include(<sanitizer/lsan_interface.h>)
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/lsan_interface.h>
+#define DEEP_JIT_EXECUTOR_HAS_LSAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+#include <sanitizer/lsan_interface.h>
+#define DEEP_JIT_EXECUTOR_HAS_LSAN 1
+#endif
+#endif
+#endif
+#endif
 
 namespace deep_jit {
 
@@ -39,7 +54,7 @@ class ThreadExecutor {
     // consume a task's timeout, and an old timeout cannot retire a newer task.
     std::mutex run_lock;
     std::shared_ptr<Context> context;
-    std::thread worker;
+    pid_t worker_pid = 0;
 
     static void thread_main(std::shared_ptr<Context> ctx) {
         detail::in_iothread = true;
@@ -65,16 +80,26 @@ class ThreadExecutor {
     }
 
     // Called with run_lock held, or during destruction. Never join stuck I/O.
+    // After fork(), the parent's worker thread no longer exists in the child:
+    // drop our reference without locking or detaching (the dead worker frame
+    // still holds a reference so ~Context() does not destroy a locked mutex
+    // or waited condition variable).
     void stop() {
-        if (not context)
+        auto ctx = std::move(context);
+        const pid_t pid = std::exchange(worker_pid, 0);
+        if (not ctx)
             return;
-        {
-            const std::lock_guard lock(context->lock);
-            context->stopped = true;
+        if (pid != ::getpid()) {
+#ifdef DEEP_JIT_EXECUTOR_HAS_LSAN
+            __lsan_ignore_object(ctx.get());
+#endif
+            return;
         }
-        context->cv.notify_one();
-        worker.detach();
-        context.reset();
+        {
+            const std::lock_guard lock(ctx->lock);
+            ctx->stopped = true;
+        }
+        ctx->cv.notify_one();
     }
 
 public:
@@ -115,10 +140,14 @@ public:
                 }
             });
 
+        const pid_t pid = ::getpid();
+        if (context and worker_pid != pid)
+            stop();
         if (not context) {
             auto ctx = std::make_shared<Context>();
-            worker = std::thread(thread_main, ctx);
+            std::thread(thread_main, ctx).detach();
             context = std::move(ctx);
+            worker_pid = pid;
         }
         std::unique_lock lock(context->lock);
         context->done = false;
@@ -189,3 +218,7 @@ auto run_in_iothread(F&& f) -> std::invoke_result_t<std::decay_t<F>&> {
 }
 
 } // namespace deep_jit
+
+#ifdef DEEP_JIT_EXECUTOR_HAS_LSAN
+#undef DEEP_JIT_EXECUTOR_HAS_LSAN
+#endif
