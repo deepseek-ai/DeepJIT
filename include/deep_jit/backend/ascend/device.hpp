@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 #include <deep_jit/backend/ascend/driver.hpp>
@@ -23,12 +24,12 @@ struct DeviceProperties {
 };
 
 class Device {
+    mutable std::once_flag prop_once;
     DeviceProperties prop{};
-    bool initialized = false;
 
 public:
     const DeviceProperties& get_prop() {
-        if (not initialized) {
+        std::call_once(prop_once, [this] {
             int device_index = 0;
             DJ_ACL_CHECK(driver::lazy_aclrtGetDevice(&device_index));
             const char* soc_name = driver::lazy_aclrtGetSocName();
@@ -48,8 +49,7 @@ public:
             DJ_ASCEND_GET_PROP(num_l2_cache_bytes, ACL_DEV_ATTR_L2_CACHE_SIZE);
             DJ_ASCEND_GET_PROP(npu_arch, ACL_DEV_ATTR_NPU_ARCH);
 #undef DJ_ASCEND_GET_PROP
-            initialized = true;
-        }
+        });
         return prop;
     }
 

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <dlfcn.h>
 
@@ -14,26 +16,45 @@ namespace deep_jit {
 
 template <typename T>
 class LazyInit {
-    std::shared_ptr<T> ptr;
-    std::function<std::shared_ptr<T>()> factory;
+    struct State {
+        std::mutex mutex;
+        std::atomic<T*> raw{nullptr};
+        std::shared_ptr<T> ptr;
+        std::function<std::shared_ptr<T>()> factory;
+
+        explicit State(std::function<std::shared_ptr<T>()> factory)
+            : factory(std::move(factory)) {}
+    };
+
+    std::shared_ptr<State> state;
+
+    T* ensure() const {
+        DJ_HOST_ASSERT(state != nullptr and state->factory != nullptr, "lazy object must be initialized before use");
+        if (T* cached = state->raw.load(std::memory_order_acquire); cached != nullptr)
+            return cached;
+        const std::lock_guard lock(state->mutex);
+        if (state->ptr == nullptr) {
+            auto created = state->factory();
+            DJ_HOST_ASSERT(created != nullptr, "lazy factory must not return nullptr");
+            state->ptr = std::move(created);
+            state->raw.store(state->ptr.get(), std::memory_order_release);
+        }
+        return state->ptr.get();
+    }
 
 public:
     explicit LazyInit(std::nullptr_t) {}
 
     explicit LazyInit(std::function<std::shared_ptr<T>()> factory)
-        : factory(std::move(factory)) {}
+        : state(std::make_shared<State>(std::move(factory))) {}
 
     T* operator->() {
-        DJ_HOST_ASSERT(factory != nullptr, "lazy object must be initialized before use");
-        if (ptr == nullptr)
-            ptr = factory();
-        DJ_HOST_ASSERT(ptr != nullptr, "lazy factory must not return nullptr");
-        return ptr.get();
+        return ensure();
     }
 
     std::shared_ptr<T> get() {
-        (void)operator->();
-        return ptr;
+        (void)ensure();
+        return state->ptr;
     }
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -25,20 +26,20 @@ inline void check_cuda_runtime(const cudaError_t error, const char* expression) 
 #endif
 
 class Device {
+    mutable std::once_flag prop_once;
+    mutable std::once_flag clock_once;
     cudaDeviceProp prop{};
     int64_t clock_rate = 0;
-    bool initialized = false;
 
 public:
     const cudaDeviceProp& get_prop() {
-        if (not initialized) {
+        std::call_once(prop_once, [this] {
             // `cudaFree(nullptr)` is to ensure the current CUDA context exists before later driver API calls
             int device_index = 0;
             DJ_CUDA_RUNTIME_CHECK(cudaGetDevice(&device_index));
             DJ_CUDA_RUNTIME_CHECK(cudaFree(nullptr));
             DJ_CUDA_RUNTIME_CHECK(cudaGetDeviceProperties(&prop, device_index));
-            initialized = true;
-        }
+        });
         return prop;
     }
 
@@ -49,13 +50,13 @@ public:
     int get_num_smem_bytes() { return static_cast<int>(get_prop().sharedMemPerBlockOptin); }
 
     int64_t get_clock_rate() {
-        if (clock_rate == 0) {
+        std::call_once(clock_once, [this] {
             int device_index = 0;
             int rate = 0;
             DJ_CUDA_RUNTIME_CHECK(cudaGetDevice(&device_index));
             DJ_CUDA_RUNTIME_CHECK(cudaDeviceGetAttribute(&rate, cudaDevAttrClockRate, device_index));
             clock_rate = static_cast<int64_t>(rate) * 1000;
-        }
+        });
         return clock_rate;
     }
 
