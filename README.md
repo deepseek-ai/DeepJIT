@@ -193,6 +193,23 @@ jit = my_library._C.get_jit()
 
 Calling `get_jit()` initializes the lazy runtime if it has not already been initialized.
 
+### Optional Python type stubs
+
+If your library exposes a pybind11 extension, you can generate `.pyi` files alongside the compiled extension. Add `pybind11-stubgen` to the build environment and wrap your existing setuptools build command:
+
+```python
+from deep_jit.stubgen import make_build_ext
+from torch.utils.cpp_extension import BuildExtension
+
+# Pass this as cmdclass to setuptools.setup().
+cmdclass = {"build_ext": make_build_ext(BuildExtension, csrc_root="csrc")}
+```
+
+The subprocess imports PyTorch before loading the extension. For an extension that has no PyTorch dependency, pass `preload=()`. Installing `tree-sitter` and `tree-sitter-cpp` enables extraction of C++ parameter names and docstrings from `csrc_root`.
+
+Stub generation is optional by default. Set `DEEP_JIT_REQUIRE_STUBS=1` in a build that must package stubs, so a missing generator or a generation error fails the build.
+
+
 ## CUDA
 
 The CUDA backend requires CUDA headers 12.4 or newer and NVCC 12.9 or newer. It uses NVCC to generate a CUBIN. Loading through `compile()` requires exactly one CUDA kernel; `compile_without_load()` only builds the artifact and does not perform that check.
