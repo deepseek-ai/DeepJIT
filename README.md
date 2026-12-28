@@ -296,7 +296,7 @@ A hook must be deterministic for a given input CUBIN and tracked signature. Impo
 The CUDA cache digest is built, in order, from:
 
 1. `Config::extra_signature`.
-2. The hash of the complete `nvcc --version` output.
+2. The hash of `nvcc --version` (excluding `Built on ...` lines).
 3. The effective compiler flags returned by `CompilerOptions::get_flags()`. Paths in `Config::include_dirs` are intentionally excluded, while any `-I...` placed directly in `nvcc_flags` or `extra_nvcc_flags` remains part of the digest.
 4. The selected `post_hook` path and file-content hash.
 5. The parser digest of the source and its tracked include tree.

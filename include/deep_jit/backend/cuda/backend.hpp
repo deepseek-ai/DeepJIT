@@ -37,7 +37,7 @@ public:
         std::string version;
 
         [[nodiscard]] std::string get_hash() const {
-            return hash::get_hex_digest(version);
+            return hash::get_hex_digest(std::regex_replace(version, std::regex(R"(^Built on [^\n]*\n?)", std::regex::multiline), ""));
         }
 
         [[nodiscard]] json to_json() const {
