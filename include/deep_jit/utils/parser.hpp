@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -16,11 +18,70 @@
 namespace deep_jit {
 
 class Parser {
+    mutable std::shared_mutex mutex;
+
+    std::string parse_includes_into_hash(std::string_view filename, std::unordered_set<std::string>& visiting) {
+        // Check cache
+        std::string key(filename);
+        {
+            const std::shared_lock lock(mutex);
+            if (const auto iterator = cache.find(key); iterator != cache.end())
+                return iterator->second;
+        }
+
+        // No circular include
+        if (visiting.contains(key))
+            DJ_PANIC("circular include may occur: {}", key);
+        visiting.insert(key);
+
+        try {
+            // Find path
+            std::filesystem::path path;
+            for (const auto& include_dir: include_dirs) {
+                const auto try_path = include_dir / filename;
+                if (std::filesystem::exists(try_path)) {
+                    path = try_path;
+                    break;
+                }
+            }
+
+            // Read code and get hash
+            std::ifstream input(path);
+            DJ_HOST_ASSERT(input.is_open(), "failed to open: {}", path.string());
+            const std::string code{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+            const auto hash = parse_into_hash(code, visiting);
+
+            // Erase and return
+            visiting.erase(key);
+            const std::unique_lock lock(mutex);
+            return cache.try_emplace(std::move(key), hash).first->second;
+        } catch (...) {
+            visiting.erase(key);
+            throw;
+        }
+    }
+
+    std::string parse_into_hash(const std::string& code, std::unordered_set<std::string>& visiting) {
+        // Parse code itself
+        hash::FNV1a hash;
+        hash.update(code);
+
+        // Parse include files
+        auto view = std::string_view(code);
+        while (not view.empty()) {
+            const auto newline = view.find('\n');
+            const auto line = view.substr(0, newline);
+            if (const auto filename = parse_include(line); not filename.empty())
+                hash.update(parse_includes_into_hash(filename, visiting));
+            view.remove_prefix(newline == std::string_view::npos ? view.size() : newline + 1);
+        }
+        return hash.get_hex_digest();
+    }
+
 public:
     const std::vector<std::filesystem::path> include_dirs;
     const std::vector<std::string> include_prefixes;
     std::unordered_map<std::string, std::string> cache;
-    std::unordered_set<std::string> visiting;
 
     Parser(std::vector<std::filesystem::path> include_dirs, std::vector<std::string> include_prefixes)
         : include_dirs(std::move(include_dirs)), include_prefixes(std::move(include_prefixes)) {}
@@ -66,57 +127,13 @@ public:
     }
 
     std::string parse_includes_into_hash(std::string_view filename) {
-        // Check cache
-        std::string key(filename);
-        if (const auto iterator = cache.find(key); iterator != cache.end())
-            return iterator->second;
-
-        // No circular include
-        if (visiting.contains(key))
-            DJ_PANIC("circular include may occur: {}", key);
-        visiting.insert(key);
-
-        try {
-            // Find path
-            std::filesystem::path path;
-            for (const auto& include_dir: include_dirs) {
-                const auto try_path = include_dir / filename;
-                if (std::filesystem::exists(try_path)) {
-                    path = try_path;
-                    break;
-                }
-            }
-
-            // Read code and get hash
-            std::ifstream input(path);
-            DJ_HOST_ASSERT(input.is_open(), "failed to open: {}", path.string());
-            const std::string code{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-            const auto hash = parse_into_hash(code);
-
-            // Erase and return
-            visiting.erase(key);
-            return cache[key] = hash;
-        } catch (...) {
-            visiting.erase(key);
-            throw;
-        }
+        std::unordered_set<std::string> visiting;
+        return parse_includes_into_hash(filename, visiting);
     }
 
     std::string parse_into_hash(const std::string& code) {
-        // Parse code itself
-        hash::FNV1a hash;
-        hash.update(code);
-
-        // Parse include files
-        auto view = std::string_view(code);
-        while (not view.empty()) {
-            const auto newline = view.find('\n');
-            const auto line = view.substr(0, newline);
-            if (const auto filename = parse_include(line); not filename.empty())
-                hash.update(parse_includes_into_hash(filename));
-            view.remove_prefix(newline == std::string_view::npos ? view.size() : newline + 1);
-        }
-        return hash.get_hex_digest();
+        std::unordered_set<std::string> visiting;
+        return parse_into_hash(code, visiting);
     }
 };
 

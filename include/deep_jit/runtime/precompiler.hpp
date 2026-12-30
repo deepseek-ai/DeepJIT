@@ -111,28 +111,30 @@ public:
 
     template <typename F>
     void enqueue(const std::string& key, F&& function) {
-        if (stopping)
-            return;
-        const auto [position, inserted] = submitted.insert(key);
-        if (not inserted)
-            return;
-        try {
-            // NOTE: Monitor memory usage; futures may retain task captures until finish().
-            Job job(std::forward<F>(function));
+        {
             const std::lock_guard lock(mutex);
-            results.push_back(job.get_future());
+            if (stopping)
+                return;
+            const auto [position, inserted] = submitted.insert(key);
+            if (not inserted)
+                return;
             try {
-                jobs.push_back(std::move(job));
+                // NOTE: Monitor memory usage; futures may retain task captures until finish().
+                Job job(std::forward<F>(function));
+                results.push_back(job.get_future());
+                try {
+                    jobs.push_back(std::move(job));
+                } catch (...) {
+                    results.pop_back();
+                    throw;
+                }
+                if (results.size() == 1)
+                    start_time = std::chrono::steady_clock::now();
+                print_progress();
             } catch (...) {
-                results.pop_back();
+                submitted.erase(position);
                 throw;
             }
-            if (results.size() == 1)
-                start_time = std::chrono::steady_clock::now();
-            print_progress();
-        } catch (...) {
-            submitted.erase(position);
-            throw;
         }
         cv.notify_one();
     }
