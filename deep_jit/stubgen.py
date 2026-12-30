@@ -151,12 +151,15 @@ def _extract_cpp_ast_metadata(
             return text(node)
         return next((r for c in node.children if (r := leaf_ident(c))), None)
 
-    def param_names_from(plist) -> list[str]:
+    def param_decls(plist):
         if plist is None:
             return []
         decls = [p for p in plist.named_children if p.type in ('parameter_declaration', 'optional_parameter_declaration')]
         if len(decls) == 1 and text(decls[0]).strip() == 'void':
             return []
+        return decls
+
+    def param_names_from(decls) -> list[str]:
         return [n if (n := leaf_ident(p.child_by_field_name('declarator')) or '').isidentifier() and not keyword.iskeyword(n) else ''
                 for p in decls]
 
@@ -198,19 +201,27 @@ def _extract_cpp_ast_metadata(
     known_classes = {text(m['name'][0]) for root in roots for m in run_query(q_class, root)}
 
     cpp_funcs: dict[CppKey, CppMeta] = {}
-    ambiguous: set[CppKey] = set()
+    signatures: dict[CppKey, tuple[str, ...] | None] = {}
     aliases: dict[tuple[str | None, str], str] = {}
     py_to_cpp: dict[tuple[str | None, str], tuple[str | None, str]] = {}
     py_cls_to_cpp: dict[str, str] = {}
 
-    def record(key: CppKey, pnames: list[str], doc: str | None) -> None:
+    def record(key: CppKey, pnames: list[str], doc: str | None, signature: tuple[str, ...] | None = None) -> None:
         if key not in cpp_funcs:
             cpp_funcs[key] = (pnames, doc)
+            signatures[key] = signature
             return
         prev_params, prev_doc = cpp_funcs[key]
-        if key in ambiguous or (prev_params is not None and prev_params != pnames):
-            ambiguous.add(key)
-            prev_params = None
+        if signatures[key] != signature:
+            signatures[key] = None
+        if prev_params is not None and prev_params != pnames:
+            # A declaration may omit names supplied by the definition.
+            # Never borrow names from a different same-arity overload.
+            pairs = list(zip(prev_params, pnames))
+            if signatures[key] is not None and all(not a or not b or a == b for a, b in pairs):
+                prev_params = [a or b for a, b in pairs]
+            else:
+                prev_params = None
         cpp_funcs[key] = (prev_params, prev_doc or doc)
 
     for root in roots:
@@ -220,19 +231,28 @@ def _extract_cpp_ast_metadata(
             if stmt is None or has_ancestor(stmt, ('compound_statement',)) is not None:
                 continue
 
+            scope = []
+            parent = stmt
+            while (parent := has_ancestor(parent, ('namespace_definition',))) is not None:
+                name = parent.child_by_field_name('name')
+                scope.insert(0, text(name) if name else str(parent.id))
+
             if decl.type == 'qualified_identifier':
                 parts = [p.strip() for p in _strip_template_args(text(decl)).split('::') if p.strip()]
                 fn_name = parts[-1] if parts else ''
                 raw_scope = parts[-2] if len(parts) >= 2 else None
                 cls_name = raw_scope if (raw_scope in known_classes or raw_scope == fn_name) else enclosing_class(stmt)
+                scope.extend(parts[:-2] if cls_name else parts[:-1])
             else:
                 cls_name, fn_name = enclosing_class(stmt), _strip_template_args(text(decl)).strip()
             if not fn_name or fn_name.startswith('~'):
                 continue
             if cls_name and fn_name == cls_name:
                 fn_name = '__init__'
-            pnames = param_names_from(m['params'][0])
-            record((cls_name, fn_name, len(pnames)), pnames, _extract_doc(stmt))
+            decls = param_decls(m['params'][0])
+            pnames = param_names_from(decls)
+            types = tuple(text(p).removesuffix(name).rstrip() for p, name in zip(decls, pnames))
+            record((cls_name, fn_name, len(pnames)), pnames, _extract_doc(stmt), ('::'.join(scope), *types))
 
         for m in run_query(q_alias, root):
             name_node = m['name'][0]
@@ -258,7 +278,7 @@ def _extract_cpp_ast_metadata(
             py_name, target = text(args[0]).strip('"'), args[1]
             if target.type == 'lambda_expression':
                 ldecl = target.child_by_field_name('declarator')
-                pnames = param_names_from(ldecl.child_by_field_name('parameters') if ldecl else None)
+                pnames = param_names_from(param_decls(ldecl.child_by_field_name('parameters') if ldecl else None))
                 if method == 'def' and py_cls is not None and pnames:
                     pnames = pnames[1:]
                 record((py_cls, py_name, len(pnames)), pnames, _extract_doc(target, climb=(py_cls is None)))
