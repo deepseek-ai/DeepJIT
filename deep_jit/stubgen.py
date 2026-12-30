@@ -310,6 +310,35 @@ def _has_unresolved_cpp_annotation(tree: ast.AST) -> bool:
     return False
 
 
+def _is_nullable_type(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return node.value is None
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        return (node.attr if isinstance(node, ast.Attribute) else node.id) in ('Any', 'object')
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _is_nullable_type(node.left) or _is_nullable_type(node.right)
+    if isinstance(node, ast.Subscript):
+        base = node.value.attr if isinstance(node.value, ast.Attribute) else getattr(node.value, 'id', '')
+        if base == 'Optional':
+            return True
+        if base == 'Union':
+            elts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            return any(_is_nullable_type(e) for e in elts)
+    return False
+
+
+def _normalize_nullable_default(part: str) -> str:
+    m = re.match(r'^([a-zA-Z_]\w*)\s*:\s*(.+?)\s*=\s*None\s*$', part)
+    if not m:
+        return part
+    name, ann = m.group(1), m.group(2).strip()
+    try:
+        node = ast.parse(ann, mode='eval').body
+    except SyntaxError:
+        return part
+    return part if _is_nullable_type(node) else f'{name}: {ann} | None = None'
+
+
 def _remove_path(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
@@ -322,6 +351,7 @@ def _postprocess_pyi(
     cpp_funcs: dict[CppKey, CppMeta],
     py_to_cpp: dict[tuple[str | None, str], tuple[str | None, str]],
     py_cls_to_cpp: dict[str, str],
+    self_module: str | None = None,
 ) -> None:
     raw_text = pyi_path.read_text(encoding='utf-8')
     text = raw_text
@@ -333,7 +363,12 @@ def _postprocess_pyi(
 
     lines, out = text.splitlines(), []
     class_re = re.compile(r'^class ([a-zA-Z_]\w*)\b')
-    def_re = re.compile(r'^(\s*)def ([a-zA-Z_]\w*)\((.*)\) -> (.+):$')
+    def_re = re.compile(r'^(\s*)def ([a-zA-Z_]\w*)\((.*)\)(?: -> (.+))?:$')
+    self_mod_re = None
+    if self_module:
+        esc = re.escape(self_module)
+        if not re.search(rf'^\s*(?:import\s+{esc}\b|from\s+\S+\s+import\s+.*\b{esc}\b)', text, flags=re.M):
+            self_mod_re = re.compile(rf'(?<![.\w]){esc}\.(?=[a-zA-Z_])')
     current_class: str | None = None
     i = 0
 
@@ -365,6 +400,7 @@ def _postprocess_pyi(
         if meta is None:
             meta = cpp_funcs.get((cpp_cls, fn_name, argc)) or cpp_funcs.get((current_class, fn_name, argc))
 
+        orig_parts = parts
         if meta and meta[0] is not None and re.search(r'\barg0\s*:', params_str):
             c_names = meta[0]
             if len(c_names) == argc and all(c_names):
@@ -386,9 +422,18 @@ def _postprocess_pyi(
                         renamed.append(part)
                 if last_pos_only != -1 and '/' not in renamed:
                     renamed.insert(last_pos_only + 1, '/')
-                params_str = ', '.join(renamed)
+                parts = renamed
 
-        out.append(f'{indent}def {fn_name}({params_str}) -> {ret_str}:')
+        parts = [_normalize_nullable_default(p) for p in parts]
+        if self_mod_re is not None:
+            parts = [self_mod_re.sub('', p) for p in parts]
+            if ret_str is not None:
+                ret_str = self_mod_re.sub('', ret_str)
+        if parts != orig_parts:
+            params_str = ', '.join(parts)
+
+        ret_suffix = f' -> {ret_str}' if ret_str is not None else ''
+        out.append(f'{indent}def {fn_name}({params_str}){ret_suffix}:')
         i += 1
 
         if meta and meta[1] and i < len(lines) and lines[i].strip() == '...':
@@ -446,9 +491,14 @@ def generate_stubs(
             raise RuntimeError(f'pybind11-stubgen produced neither {gen_file} nor {gen_dir}')
 
         # Post-process and validate inside same-filesystem staging dir before publishing.
-        cpp_funcs, py_to_cpp, py_cls_to_cpp = _extract_cpp_ast_metadata(Path(csrc_root)) if csrc_root else ({}, {}, {})
+        try:
+            cpp_funcs, py_to_cpp, py_cls_to_cpp = _extract_cpp_ast_metadata(Path(csrc_root)) if csrc_root else ({}, {}, {})
+        except Exception as exc:
+            print(f'[stubgen] warning: optional C++ AST enrichment failed ({exc}); continuing without it')
+            cpp_funcs, py_to_cpp, py_cls_to_cpp = {}, {}, {}
         for p in pyi_files:
-            _postprocess_pyi(p, cpp_funcs, py_to_cpp, py_cls_to_cpp)
+            self_mod = module_name if p in (gen_file, gen_dir / '__init__.pyi') else None
+            _postprocess_pyi(p, cpp_funcs, py_to_cpp, py_cls_to_cpp, self_module=self_mod)
 
         if src_artifact.is_file():
             os.replace(src_artifact, dst_artifact)
