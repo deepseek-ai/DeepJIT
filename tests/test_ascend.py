@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import platform
 import shutil
 import signal
 import subprocess
@@ -24,6 +25,23 @@ if not __debug__:
 
 ROOT = Path(__file__).resolve().parent.parent
 TEST_ASCEND_PROJECT = ROOT / 'tests' / 'test_ascend_proj'
+
+
+def get_host_triplet():
+    machine = platform.machine().lower()
+    if machine in ('x86_64', 'amd64'):
+        return 'x86_64-linux'
+    if machine in ('aarch64', 'arm64'):
+        return 'aarch64-linux'
+    raise RuntimeError(f'Unsupported Ascend host architecture: {machine}')
+
+
+def find_ascend_tool(ascend_home, name):
+    for subdir in ('bin', 'compiler/ccec_compiler/bin', 'tools/ccec_compiler/bin', 'tools/bisheng_compiler/bin'):
+        candidate = ascend_home / subdir / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError(f'Ascend toolkit {ascend_home} has no executable {name}')
 
 
 def get_ascend_home():
@@ -122,14 +140,15 @@ else:
 
 
 def validate_compile_releases_gil(module, temporary_dir, ascend_home):
+    host_triplet = get_host_triplet()
     fake_toolkit = temporary_dir / 'delayed_toolkit'
     (fake_toolkit / 'bin').mkdir(parents=True)
-    (fake_toolkit / 'aarch64-linux/asc').mkdir(parents=True)
+    (fake_toolkit / host_triplet / 'asc').mkdir(parents=True)
     shutil.copy2(TEST_ASCEND_PROJECT / 'scripts' / 'delayed_bisheng.py', fake_toolkit / 'bin/bisheng')
     (fake_toolkit / 'bin/bisheng').chmod(0o755)
-    (fake_toolkit / 'bin/ld.lld').symlink_to(ascend_home / 'bin/ld.lld')
-    (fake_toolkit / 'aarch64-linux/asc/include').symlink_to(
-        ascend_home / 'aarch64-linux/asc/include', target_is_directory=True)
+    (fake_toolkit / 'bin/ld.lld').symlink_to(find_ascend_tool(ascend_home, 'ld.lld'))
+    (fake_toolkit / host_triplet / 'asc/include').symlink_to(
+        ascend_home / host_triplet / 'asc/include', target_is_directory=True)
 
     cache_root = temporary_dir / 'gil_cache'
     barrier_dir = temporary_dir / 'bisheng_barrier'
@@ -137,7 +156,7 @@ def validate_compile_releases_gil(module, temporary_dir, ascend_home):
     environment = {
         'ASCEND_HOME_PATH': str(fake_toolkit),
         'ASCEND_GIL_JIT_CACHE_DIR': str(cache_root),
-        'DEEP_JIT_TEST_REAL_BISHENG': str(ascend_home / 'bin/bisheng'),
+        'DEEP_JIT_TEST_REAL_BISHENG': str(find_ascend_tool(ascend_home, 'bisheng')),
         'DEEP_JIT_TEST_BISHENG_BARRIER_DIR': str(barrier_dir),
         'DEEP_JIT_TEST_PYTHON_PROGRESS_PATH': str(progress_path),
     }
@@ -329,7 +348,7 @@ def run_worker():
         ROOT / 'include',
         Path(sysconfig.get_paths()['include']),
         ascend_home / 'include',
-        ascend_home / 'aarch64-linux/include',
+        ascend_home / get_host_triplet() / 'include',
         *(() if has_stable_stream else (
             torch_npu_dir / 'include',
             torch_npu_dir / 'include/third_party/acl/inc',

@@ -25,7 +25,7 @@ DeepJIT handles the JIT infrastructure so that kernel libraries can focus on the
 | Backend | Device toolchain and runtime | Integration requirements |
 | --- | --- | --- |
 | **CUDA** | NVCC compiles CUDA source to CUBIN; the CUDA Driver API loads and launches kernels. | CUDA headers 12.4+, NVCC 12.9+, and PyTorch with CUDA support. |
-| **Ascend** | Bisheng and ld.lld compile and link Ascend kernel source; ACL loads and launches kernels. | CANN with `bin/bisheng`, `bin/ld.lld`, and the Ascend `adv_api` headers; ACL headers and PyTorch with `torch_npu` runtime (`torch_npu` C++ headers/libraries are only needed on PyTorch < 2.13). |
+| **Ascend** | Bisheng and ld.lld compile and link Ascend kernel source; ACL loads and launches kernels. | CANN with `bisheng`, `ld.lld`, and the Ascend `adv_api` headers (`x86_64-linux` or `aarch64-linux`); ACL headers and PyTorch with `torch_npu` runtime (`torch_npu` C++ headers/libraries are only needed on PyTorch < 2.13). |
 
 The host environment must provide Linux, a C++20 compiler and standard library with `std::format` support, and the dependencies for the selected backend. The default GIL support also requires Python and pybind11; consumers that manage the GIL themselves can disable it as described under [Integration](#integration). DeepJIT is intended to be embedded into your extension as a header-only dependency. CUDA consumers should compile with `TORCH_TARGET_VERSION=0x020a000000000000` and `USE_CUDA`; this targets PyTorch's stable ABI with PyTorch 2.10 as the minimum runtime version.
 
@@ -407,7 +407,7 @@ If both CUDA root variables are unset or empty and `which nvcc` fails, DeepJIT t
 
 ## Ascend
 
-The Ascend backend requires ACL headers, PyTorch with `torch_npu` runtime (`torch_npu` C++ headers on PyTorch < 2.13), and a CANN toolkit containing `bin/bisheng` and `bin/ld.lld`. It compiles `kernel.asc` to `kernel.rel.o`, links `kernel.o`, parses the unique `.ascend.meta.*` kernel name, and loads it through ACL.
+The Ascend backend requires ACL headers, PyTorch with `torch_npu` runtime (`torch_npu` C++ headers on PyTorch < 2.13), and a CANN toolkit containing `bisheng` and `ld.lld` (under `bin/`, `compiler/ccec_compiler/bin/`, `tools/ccec_compiler/bin/`, or `tools/bisheng_compiler/bin/`). It compiles `kernel.asc` to `kernel.rel.o`, links `kernel.o`, parses the unique `.ascend.meta.*` kernel name, and loads it through ACL.
 
 ```cpp
 inline auto jit = deep_jit::create_lazy_jit<deep_jit::Ascend>(
@@ -425,13 +425,13 @@ jit->launch(kernel, {.num_blocks = num_blocks}, output, input, count);
 An unset stream uses the current torch_npu stream. `num_blocks` is required. `num_ubuf_bytes` controls dynamic UB size, and `num_launch_timeout_secs` defaults to `JIT_LAUNCH_TIMEOUT`.
 When `ASCEND_LAUNCH_BLOCKING` is enabled, DeepJIT synchronizes the device after every launch.
 
-`deep_jit::ascend::CompilerOptions` supports the optimization level, `dav-*` architecture, debug information, assembly dumping, and replace/append lists for Bisheng and linker flags. The defaults are `-O2`, `--cce-aicore-only`, VF loop unrolling, and `ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file`. `<toolkit>/aarch64-linux/asc/include/adv_api` is required and added automatically.
+`deep_jit::ascend::CompilerOptions` supports the optimization level, `dav-*` architecture, debug information, assembly dumping, and replace/append lists for Bisheng and linker flags. The defaults are `-O2`, `--cce-aicore-only`, VF loop unrolling, and `ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file`. `<toolkit>/<host-triplet>/asc/include/adv_api` (`x86_64-linux` or `aarch64-linux`) is required and added automatically.
 
 Assembly dumping writes Bisheng saved intermediates under the artifact's `asm/` directory. Like CUDA's PTX/SASS dumps, it does not change the cache digest and only runs on a cache miss.
 
 Device queries are available through `jit->device`, including `get_npu_arch()`, `get_num_sms()`/`get_num_aicore_cores()`, vector and cube core counts, UB size, and L2 size.
 
-Toolkit discovery checks `ASCEND_HOME_PATH`, `ASCEND_TOOLKIT_HOME`, `/usr/local/Ascend/ascend-toolkit/latest`, and `/usr/local/Ascend/cann`, in that order.
+Toolkit discovery checks `ASCEND_HOME_PATH`, `ASCEND_TOOLKIT_HOME`, `/usr/local/Ascend/ascend-toolkit/latest`, and `/usr/local/Ascend/cann`, in that order, and probes `bin`, `compiler/ccec_compiler/bin`, `tools/ccec_compiler/bin`, and `tools/bisheng_compiler/bin` for `bisheng` and `ld.lld`.
 
 For AICPU kernels, use the same `Runtime<Ascend>` with `.aicpu = true`:
 

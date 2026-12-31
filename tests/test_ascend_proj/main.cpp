@@ -288,6 +288,121 @@ extern "C" __aicpu__ __global__ unsigned int missing() { return deep_jit_missing
     DJ_HOST_ASSERT(fs::is_empty(failure_root));
 }
 
+void test_ascend_toolkit_discovery(const fs::path& cache_root) {
+    struct EnvGuard {
+        std::string name;
+        std::optional<std::string> saved;
+
+        explicit EnvGuard(std::string env_name) : name(std::move(env_name)) {
+            if (const char* value = std::getenv(name.c_str()); value != nullptr)
+                saved = value;
+        }
+
+        ~EnvGuard() {
+            if (saved.has_value())
+                set_env(name, *saved);
+            else
+                unset_env(name);
+        }
+    };
+
+    const EnvGuard saved_home("ASCEND_HOME_PATH");
+    const EnvGuard saved_toolkit("ASCEND_TOOLKIT_HOME");
+
+#if defined(__x86_64__) || defined(_M_X64)
+    constexpr const char* host_triplet = "x86_64-linux";
+#elif defined(__aarch64__)
+    constexpr const char* host_triplet = "aarch64-linux";
+#else
+#error "Unsupported Ascend host architecture"
+#endif
+
+    const auto write_executable = [](const fs::path& path) {
+        deep_jit::make_dirs(path.parent_path());
+        deep_jit::write_file_sync(path, "#!/bin/sh\nexit 0\n");
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                        fs::perm_options::replace);
+    };
+
+    const auto discovery_root = cache_root / "ascend_toolkit_discovery";
+    deep_jit::safe_remove_all(discovery_root);
+
+    const auto make_fake_toolkit = [&](const std::string& name, const std::string& tool_dir) {
+        const auto root = fs::absolute(discovery_root / name).lexically_normal();
+        deep_jit::make_dirs(root / host_triplet / "asc/include/adv_api");
+        write_executable(root / tool_dir / "bisheng");
+        write_executable(root / tool_dir / "ld.lld");
+        return root;
+    };
+
+    // Standard CANN layouts: legacy bin/, CANN 8.x ccec_compiler, CANN 9.x bisheng_compiler
+    for (const auto& [name, tool_dir] : std::vector<std::pair<std::string, std::string>>{
+             {"legacy_bin", "bin"},
+             {"compiler_ccec", "compiler/ccec_compiler/bin"},
+             {"tools_ccec", "tools/ccec_compiler/bin"},
+             {"tools_bisheng", "tools/bisheng_compiler/bin"},
+         }) {
+        const auto root = make_fake_toolkit(name, tool_dir);
+        set_env("ASCEND_HOME_PATH", root.string());
+        unset_env("ASCEND_TOOLKIT_HOME");
+        const auto toolkit = deep_jit::Ascend::find_ascend_toolkit();
+        DJ_HOST_ASSERT(toolkit.root == root);
+        DJ_HOST_ASSERT(toolkit.bisheng == root / tool_dir / "bisheng");
+        DJ_HOST_ASSERT(toolkit.ld_lld == root / tool_dir / "ld.lld");
+        DJ_HOST_ASSERT(toolkit.asc_devkit_include == root / host_triplet / "asc/include/adv_api");
+    }
+
+    // Precedence: bin/ beats nested compiler dirs; ASCEND_HOME_PATH beats ASCEND_TOOLKIT_HOME
+    const auto multi = make_fake_toolkit("multi_layout", "tools/bisheng_compiler/bin");
+    write_executable(multi / "bin/bisheng");
+    write_executable(multi / "bin/ld.lld");
+    const auto fallback = make_fake_toolkit("fallback_toolkit", "compiler/ccec_compiler/bin");
+    set_env("ASCEND_HOME_PATH", multi.string());
+    set_env("ASCEND_TOOLKIT_HOME", fallback.string());
+    {
+        const auto toolkit = deep_jit::Ascend::find_ascend_toolkit();
+        DJ_HOST_ASSERT(toolkit.root == multi);
+        DJ_HOST_ASSERT(toolkit.bisheng == multi / "bin/bisheng");
+        DJ_HOST_ASSERT(toolkit.ld_lld == multi / "bin/ld.lld");
+    }
+
+    set_env("ASCEND_HOME_PATH", "");
+    {
+        const auto toolkit = deep_jit::Ascend::find_ascend_toolkit();
+        DJ_HOST_ASSERT(toolkit.root == fallback);
+        DJ_HOST_ASSERT(toolkit.bisheng == fallback / "compiler/ccec_compiler/bin/bisheng");
+        DJ_HOST_ASSERT(toolkit.ld_lld == fallback / "compiler/ccec_compiler/bin/ld.lld");
+    }
+
+    // Non-executable tool in bin/ is skipped in favor of an executable tool in a later layout
+    const auto non_exec = make_fake_toolkit("non_exec_bin", "tools/bisheng_compiler/bin");
+    deep_jit::make_dirs(non_exec / "bin");
+    deep_jit::write_file_sync(non_exec / "bin/bisheng", "not executable");
+    fs::permissions(non_exec / "bin/bisheng", fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace);
+    set_env("ASCEND_HOME_PATH", non_exec.string());
+    {
+        const auto toolkit = deep_jit::Ascend::find_ascend_toolkit();
+        DJ_HOST_ASSERT(toolkit.root == non_exec);
+        DJ_HOST_ASSERT(toolkit.bisheng == non_exec / "tools/bisheng_compiler/bin/bisheng");
+    }
+
+    // Missing tools and missing adv_api include directory must fail clearly
+    const auto missing_bisheng = fs::absolute(discovery_root / "missing_bisheng").lexically_normal();
+    deep_jit::make_dirs(missing_bisheng / host_triplet / "asc/include/adv_api");
+    write_executable(missing_bisheng / "bin/ld.lld");
+    set_env("ASCEND_HOME_PATH", missing_bisheng.string());
+    expect_failure([] { (void)deep_jit::Ascend::find_ascend_toolkit(); }, "has no executable bisheng");
+
+    const auto missing_adv_api = fs::absolute(discovery_root / "missing_adv_api").lexically_normal();
+    write_executable(missing_adv_api / "bin/bisheng");
+    write_executable(missing_adv_api / "bin/ld.lld");
+    set_env("ASCEND_HOME_PATH", missing_adv_api.string());
+    expect_failure([] { (void)deep_jit::Ascend::find_ascend_toolkit(); }, "Ascend adv_api include directory was not found");
+
+    deep_jit::safe_remove_all(discovery_root);
+}
+
 void test_environment(const fs::path& cache_root) {
     set_env("DJ_TEST_VALUE", "global");
     set_env("ASCEND_ENV_TEST_VALUE", "library");
@@ -916,6 +1031,7 @@ void run_tests(pybind11::module_ module) {
     DJ_HOST_ASSERT(cache_root_env != nullptr, "DEEP_JIT_ASCEND_TEST_CACHE_ROOT must be set");
     const auto cache_root = fs::absolute(cache_root_env).lexically_normal();
 
+    run_test("Ascend toolkit discovery", [&] { test_ascend_toolkit_discovery(cache_root); });
     run_test("environment precedence", [&] { test_environment(cache_root); });
     run_test("configuration", test_config);
     run_test("filesystem and command utilities", [&] { test_filesystem_and_command(cache_root); });
