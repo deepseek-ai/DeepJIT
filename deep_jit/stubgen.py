@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import keyword
 import os
 import re
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
@@ -339,6 +341,34 @@ def _normalize_nullable_default(part: str) -> str:
     return part if _is_nullable_type(node) else f'{name}: {ann} | None = None'
 
 
+def _strip_self_module(part: str, pattern: re.Pattern[str]) -> str:
+    if not pattern.search(part):
+        return part
+    if '"' not in part and "'" not in part:
+        return pattern.sub('', part)
+
+    # Strings in defaults and Literal are data. Other quoted types can be forward references.
+    chunks, start = [], 0
+    in_default, previous, literal_scopes = False, '', []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(part).readline):
+            if token.string == '=':
+                in_default = True
+            elif token.string == '[':
+                literal_scopes.append(previous == 'Literal')
+            elif token.string == ']' and literal_scopes:
+                literal_scopes.pop()
+            elif token.type == tokenize.STRING and (in_default or any(literal_scopes)):
+                chunks.append(pattern.sub('', part[start:token.start[1]]))
+                chunks.append(token.string)
+                start = token.end[1]
+            previous = token.string
+    except tokenize.TokenError:
+        return part
+    chunks.append(pattern.sub('', part[start:]))
+    return ''.join(chunks)
+
+
 def _remove_path(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
@@ -426,9 +456,9 @@ def _postprocess_pyi(
 
         parts = [_normalize_nullable_default(p) for p in parts]
         if self_mod_re is not None:
-            parts = [self_mod_re.sub('', p) for p in parts]
+            parts = [_strip_self_module(p, self_mod_re) for p in parts]
             if ret_str is not None:
-                ret_str = self_mod_re.sub('', ret_str)
+                ret_str = _strip_self_module(ret_str, self_mod_re)
         if parts != orig_parts:
             params_str = ', '.join(parts)
 
